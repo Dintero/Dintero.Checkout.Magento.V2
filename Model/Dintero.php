@@ -205,6 +205,11 @@ class Dintero extends AbstractMethod
     protected $dbTransactionFactory;
 
     /**
+     * @var SalesReferenceLocator
+     */
+    private $salesReferenceLocator;
+
+    /**
      * @var string
      */
     protected $_infoBlockType = \Dintero\Checkout\Block\Info::class;
@@ -252,6 +257,7 @@ class Dintero extends AbstractMethod
      * @param AbstractDb|null $resourceCollection
      * @param array $data
      * @param DirectoryHelper|null $directory
+     * @param SalesReferenceLocator|null $salesReferenceLocator
      */
     public function __construct(
         Context                    $context,
@@ -273,7 +279,8 @@ class Dintero extends AbstractMethod
         ?AbstractResource          $resource = null,
         ?AbstractDb                $resourceCollection = null,
         ?array                     $data = [],
-        ?DirectoryHelper           $directory = null
+        ?DirectoryHelper           $directory = null,
+        ?SalesReferenceLocator     $salesReferenceLocator = null
     ) {
         parent::__construct(
             $context,
@@ -299,6 +306,8 @@ class Dintero extends AbstractMethod
         $this->config = $config;
         $this->transactionRepository = $transactionRepository;
         $this->dbTransactionFactory = $dbTransactionFactory;
+        $this->salesReferenceLocator = $salesReferenceLocator
+            ?? ObjectManager::getInstance()->get(SalesReferenceLocator::class);
     }
 
     /**
@@ -333,7 +342,10 @@ class Dintero extends AbstractMethod
     }
 
     /**
-     * Process
+     * Process the transaction for the order with this increment id in the current store
+     *
+     * An increment id is unique per store only, so the order is looked up in the store of the request.
+     * Callers that already have the order use processOrderTransaction().
      *
      * @param string $merchantOrderId
      * @param string $transactionId
@@ -345,7 +357,27 @@ class Dintero extends AbstractMethod
     public function process($merchantOrderId, $transactionId, $sessionId = null)
     {
         /** @var \Magento\Sales\Model\Order $order */
-        $order = $this->orderFactory->create()->loadByIncrementId($merchantOrderId);
+        $order = $this->orderFactory->create();
+        $orderId = $this->salesReferenceLocator->getOrderId((string)$merchantOrderId);
+        if ($orderId) {
+            $this->orderResource->load($order, $orderId);
+        }
+
+        $this->processOrderTransaction($order, $transactionId, $sessionId);
+    }
+
+    /**
+     * Process the transaction for the order
+     *
+     * @param \Magento\Sales\Model\Order $order
+     * @param string $transactionId
+     * @param string|null $sessionId
+     * @throws LocalizedException
+     * @throws \Magento\Payment\Gateway\Http\ClientException
+     * @throws \Magento\Payment\Gateway\Http\ConverterException
+     */
+    public function processOrderTransaction($order, $transactionId, $sessionId = null)
+    {
         $payment = $order->getPayment();
         if (!$payment || $payment->getMethod() != $this->getCode()) {
             throw new LocalizedException(
@@ -383,7 +415,7 @@ class Dintero extends AbstractMethod
         );
 
         $this->logger->debug([
-            'Processing order #: ' . $merchantOrderId,
+            'Processing order #: ' . $order->getIncrementId(),
             'Order real id: ' . $order->getId(),
         ]);
 

@@ -47,6 +47,7 @@ class CouponCallback extends ShippingCallback implements \Dintero\Checkout\Api\C
      * @param DiscountLineBuilder $discountLineBuilder
      * @param ShippingManagementInterface $shippingOptionManagement
      * @param GiftCardItemBuilder $giftCardItemBuilder
+     * @param SalesReferenceLocator|null $salesReferenceLocator
      */
     public function __construct(
         \Magento\Framework\App\RequestInterface $request,
@@ -66,7 +67,8 @@ class CouponCallback extends ShippingCallback implements \Dintero\Checkout\Api\C
         RuleManagementInterface $ruleManagement,
         DiscountLineBuilder $discountLineBuilder,
         ShippingManagementInterface $shippingOptionManagement,
-        GiftCardItemBuilder $giftCardItemBuilder
+        GiftCardItemBuilder $giftCardItemBuilder,
+        ?SalesReferenceLocator $salesReferenceLocator = null
     ) {
         parent::__construct(
             $request,
@@ -85,7 +87,8 @@ class CouponCallback extends ShippingCallback implements \Dintero\Checkout\Api\C
             $lineIdGenerator,
             $ruleManagement,
             $discountLineBuilder,
-            $giftCardItemBuilder
+            $giftCardItemBuilder,
+            $salesReferenceLocator
         );
         $this->shippingOptionManagement = $shippingOptionManagement;
     }
@@ -121,9 +124,7 @@ class CouponCallback extends ShippingCallback implements \Dintero\Checkout\Api\C
             \Dintero\Checkout\Api\Data\Shipping\RequestInterface::class
         );
 
-        /** @var \Magento\Quote\Model\Quote $quote */
-        $quote = $this->quoteFactory->create();
-        $this->quoteResource->load($quote, $request->getMerchantReference(), 'reserved_order_id');
+        $quote = $this->loadQuoteByReference((string)$request->getMerchantReference());
 
         $this->assertValidSession($quote, $request);
 

@@ -2,6 +2,7 @@
 
 namespace Dintero\Checkout\Model;
 
+use Magento\Framework\App\ObjectManager;
 use Magento\Framework\ObjectManagerInterface;
 use Magento\Framework\App\RequestInterface;
 use Magento\Framework\DataObjectFactory;
@@ -67,6 +68,11 @@ class EmbeddedCallback implements \Dintero\Checkout\Api\EmbeddedCallbackInterfac
     protected $paymentMethodFactory;
 
     /**
+     * @var SalesReferenceLocator
+     */
+    private $salesReferenceLocator;
+
+    /**
      * EmbeddedCallback constructor.
      *
      * @param LoggerInterface $logger
@@ -78,6 +84,8 @@ class EmbeddedCallback implements \Dintero\Checkout\Api\EmbeddedCallbackInterfac
      * @param ObjectManagerInterface $objectManager
      * @param OrderFactory $orderFactory
      * @param CreateOrder $createOrder
+     * @param DinteroFactory $paymentMethodFactory
+     * @param SalesReferenceLocator|null $salesReferenceLocator
      */
     public function __construct(
         LoggerInterface $logger,
@@ -89,7 +97,8 @@ class EmbeddedCallback implements \Dintero\Checkout\Api\EmbeddedCallbackInterfac
         ObjectManagerInterface $objectManager,
         OrderFactory $orderFactory,
         CreateOrder $createOrder,
-        DinteroFactory $paymentMethodFactory
+        DinteroFactory $paymentMethodFactory,
+        ?SalesReferenceLocator $salesReferenceLocator = null
     ) {
         $this->logger = $logger;
         $this->request = $request;
@@ -101,6 +110,8 @@ class EmbeddedCallback implements \Dintero\Checkout\Api\EmbeddedCallbackInterfac
         $this->orderFactory = $orderFactory;
         $this->createOrder = $createOrder;
         $this->paymentMethodFactory = $paymentMethodFactory;
+        $this->salesReferenceLocator = $salesReferenceLocator
+            ?? ObjectManager::getInstance()->get(SalesReferenceLocator::class);
     }
 
     /**
@@ -118,10 +129,13 @@ class EmbeddedCallback implements \Dintero\Checkout\Api\EmbeddedCallbackInterfac
                 $request->setMerchantReference($this->request->getParam('merchant_reference'));
             }
 
+            // the callback URL carries the store code, and an increment id is unique per store only
             /** @var \Magento\Sales\Model\Order $order */
-            $order = $this->orderFactory->create()->loadByIncrementId($request->getMerchantReference());
-            if ($order->getId()) {
-                $this->paymentMethodFactory->create()->process($order->getIncrementId(), $request->getId());
+            $order = $this->orderFactory->create();
+            $orderId = $this->salesReferenceLocator->getOrderId((string)$request->getMerchantReference());
+            if ($orderId) {
+                $order->load($orderId);
+                $this->paymentMethodFactory->create()->processOrderTransaction($order, $request->getId());
                 return;
             }
 

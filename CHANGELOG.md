@@ -4,6 +4,8 @@
 - callbacks now resolve the quote from the transaction's merchant_reference as returned by the Dintero API instead of trusting request data;
 - a transaction is only turned into an order while the cart is still on the Dintero session it was paid in (both ids taken server side); a payment from a superseded session is released instead; the request-supplied session id check in the embedded/express callbacks was removed;
 - a cancelled payment clears the cart's Dintero session on every path (success return and callbacks), so a new session is initialized;
+- quotes and orders are looked up by merchant reference within one store (Magento only guarantees increment ids to be unique per store): callbacks use the store of the callback URL, the success page the shopper's store; the redirect-flow callback URL now names the order's store (`___store` when store codes are not in URLs);
+- added `Dintero\Checkout\Model\Dintero::processOrderTransaction()` for callers that already have the order; `process()` keeps working and looks the order up in the current store;
 - prevented duplicate orders when the success return and the callback arrive at the same time; a Dintero transaction can back only one order;
 - validated that the transaction amount covers the quote; when the cart changed after payment, no order is created, the authorization is voided and a captured amount is reported to the admin for refund;
 - orders created from an inactive (merged) cart are put on hold for admin review;

@@ -281,7 +281,7 @@ class Client
             return $this->configHelper->getEmbeddedCheckoutCallback($storeCode);
         }
 
-        return $this->configHelper->getCallbackUrl();
+        return $this->configHelper->getCallbackUrl($storeCode);
     }
 
     /**

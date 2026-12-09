@@ -20,7 +20,7 @@ use Magento\Customer\Api\CustomerRepositoryInterface;
 use Magento\Sales\Api\InvoiceRepositoryInterface;
 use Magento\Sales\Model\Order\Payment\Transaction\Builder;
 use Magento\Sales\Api\OrderRepositoryInterface;
-use Magento\Framework\App\ObjectManager as AppObjectManager;
+use Magento\Framework\App\ObjectManager;
 use Magento\Framework\Lock\LockManagerInterface;
 use Magento\Framework\Notification\NotifierInterface;
 use Magento\Sales\Model\OrderFactory;
@@ -44,6 +44,11 @@ class CreateOrder
      * @var CacheInterface
      */
     private $cache;
+
+    /**
+     * @var SalesReferenceLocator
+     */
+    private $salesReferenceLocator;
 
     /**
      * @var LockManagerInterface
@@ -169,6 +174,7 @@ class CreateOrder
      * @param NotifierInterface|null $notifier
      * @param LoggerInterface|null $logger
      * @param CacheInterface|null $cache
+     * @param SalesReferenceLocator|null $salesReferenceLocator
      */
     public function __construct(
         Client $apiClient,
@@ -191,13 +197,16 @@ class CreateOrder
         ?OrderFactory $orderFactory = null,
         ?NotifierInterface $notifier = null,
         ?LoggerInterface $logger = null,
-        ?CacheInterface $cache = null
+        ?CacheInterface $cache = null,
+        ?SalesReferenceLocator $salesReferenceLocator = null
     ) {
-        $this->cache = $cache ?? AppObjectManager::getInstance()->get(CacheInterface::class);
-        $this->lockManager = $lockManager ?? AppObjectManager::getInstance()->get(LockManagerInterface::class);
-        $this->orderFactory = $orderFactory ?? AppObjectManager::getInstance()->get(OrderFactory::class);
-        $this->notifier = $notifier ?? AppObjectManager::getInstance()->get(NotifierInterface::class);
-        $this->logger = $logger ?? AppObjectManager::getInstance()->get(LoggerInterface::class);
+        $this->cache = $cache ?? ObjectManager::getInstance()->get(CacheInterface::class);
+        $this->salesReferenceLocator = $salesReferenceLocator
+            ?? ObjectManager::getInstance()->get(SalesReferenceLocator::class);
+        $this->lockManager = $lockManager ?? ObjectManager::getInstance()->get(LockManagerInterface::class);
+        $this->orderFactory = $orderFactory ?? ObjectManager::getInstance()->get(OrderFactory::class);
+        $this->notifier = $notifier ?? ObjectManager::getInstance()->get(NotifierInterface::class);
+        $this->logger = $logger ?? ObjectManager::getInstance()->get(LoggerInterface::class);
         $this->apiClient = $apiClient;
         $this->cartManagement = $cartManagement;
         $this->quoteFactory = $quoteFactory;
@@ -302,7 +311,8 @@ class CreateOrder
     public function createFromTransactionReference($transactionId, $storeId = null)
     {
         $transactionData = $this->fetchTransaction($transactionId, $storeId);
-        $quote = $this->loadQuoteByReservedOrderId((string)$transactionData['merchant_reference']);
+        // an increment id is unique per store only: the cart is looked up in the store the callback came for
+        $quote = $this->loadQuoteByReservedOrderId((string)$transactionData['merchant_reference'], $storeId);
 
         return $this->createForTransaction($quote, $transactionId, $transactionData, $storeId);
     }
@@ -357,7 +367,7 @@ class CreateOrder
         }
 
         try {
-            $existingOrder = $this->orderFactory->create()->loadByIncrementId($merchantReference);
+            $existingOrder = $this->loadOrderByIncrementId($merchantReference, $storeId);
             if ($existingOrder->getId()) {
                 $existingTransId = (string)($existingOrder->getPayment()
                     ? $existingOrder->getPayment()->getLastTransId()
@@ -531,7 +541,10 @@ class CreateOrder
         $paymentMethodInstance = $this->paymentMethodFactory->create();
 
         if ($dinteroTransaction->getStatus() == Client::STATUS_ON_HOLD) {
-            $paymentMethodInstance->process($order->getIncrementId(), $transactionId);
+            $paymentMethodInstance->processOrderTransaction(
+                $this->orderFactory->create()->load($order->getId()),
+                $transactionId
+            );
         } else {
             $paymentMethodInstance->sendOrderEmail($order, !$order->getEmailSent());
         }
@@ -701,17 +714,40 @@ class CreateOrder
     }
 
     /**
-     * Load a quote by the reference the transaction was made for (fresh instance; empty when none exists)
+     * Load the store's quote by the reference the transaction was made for (fresh instance; empty when none exists)
      *
      * @param string $reservedOrderId
+     * @param int|string|null $storeId null means the current store
      * @return \Magento\Quote\Model\Quote
      */
-    private function loadQuoteByReservedOrderId(string $reservedOrderId)
+    private function loadQuoteByReservedOrderId(string $reservedOrderId, $storeId = null)
     {
         $quote = $this->quoteFactory->create();
-        $this->quoteResource->load($quote, $reservedOrderId, 'reserved_order_id');
+        $quoteId = $this->salesReferenceLocator->getQuoteId($reservedOrderId, $storeId);
+        if ($quoteId) {
+            $this->quoteResource->load($quote, $quoteId);
+        }
 
         return $quote;
+    }
+
+    /**
+     * Load the store's order by increment id (fresh instance; empty when none exists)
+     *
+     * @param string $incrementId
+     * @param int|string|null $storeId null means the current store
+     * @return Order
+     */
+    private function loadOrderByIncrementId(string $incrementId, $storeId = null)
+    {
+        /** @var Order $order */
+        $order = $this->orderFactory->create();
+        $orderId = $this->salesReferenceLocator->getOrderId($incrementId, $storeId);
+        if ($orderId) {
+            $order->load($orderId);
+        }
+
+        return $order;
     }
 
     /**

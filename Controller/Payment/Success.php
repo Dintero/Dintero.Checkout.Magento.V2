@@ -10,6 +10,8 @@ use Magento\Framework\App\Action\Context;
 use Magento\Quote\Model\QuoteFactory;
 use Magento\Sales\Model\OrderFactory;
 use Dintero\Checkout\Model\DinteroFactory;
+use Dintero\Checkout\Model\SalesReferenceLocator;
+use Magento\Framework\App\ObjectManager;
 use Psr\Log\LoggerInterface;
 
 /**
@@ -57,6 +59,11 @@ class Success extends Action
     protected $logger;
 
     /**
+     * @var SalesReferenceLocator
+     */
+    private $salesReferenceLocator;
+
+    /**
      * @param Context $context
      * @param OrderFactory $orderFactory
      * @param Session $checkoutSession
@@ -64,6 +71,8 @@ class Success extends Action
      * @param CreateOrder $createOrder
      * @param DinteroFactory $paymentMethodFactory
      * @param Client $client
+     * @param LoggerInterface $logger
+     * @param SalesReferenceLocator|null $salesReferenceLocator
      */
     public function __construct(
         Context $context,
@@ -73,7 +82,8 @@ class Success extends Action
         CreateOrder $createOrder,
         DinteroFactory $paymentMethodFactory,
         Client $client,
-        LoggerInterface $logger
+        LoggerInterface $logger,
+        ?SalesReferenceLocator $salesReferenceLocator = null
     ) {
         parent::__construct($context);
         $this->orderFactory = $orderFactory;
@@ -83,6 +93,8 @@ class Success extends Action
         $this->paymentMethodFactory = $paymentMethodFactory;
         $this->client = $client;
         $this->logger = $logger;
+        $this->salesReferenceLocator = $salesReferenceLocator
+            ?? ObjectManager::getInstance()->get(SalesReferenceLocator::class);
     }
 
     /**
@@ -94,9 +106,14 @@ class Success extends Action
     {
         $result = $this->resultRedirectFactory->create();
 
+        // an increment id is unique per store only: look the order up in the shopper's store
+        $merchantReference = $this->getRequest()->getParam('merchant_reference');
         /** @var \Magento\Sales\Model\Order $order */
-        $order = $this->orderFactory->create()
-            ->loadByIncrementId($this->getRequest()->getParam('merchant_reference'));
+        $order = $this->orderFactory->create();
+        $orderId = is_string($merchantReference) ? $this->salesReferenceLocator->getOrderId($merchantReference) : null;
+        if ($orderId) {
+            $order->load($orderId);
+        }
 
         $transactionId = $this->getRequest()->getParam('transaction_id');
         if ($transactionId !== null
@@ -110,7 +127,7 @@ class Success extends Action
         if ($transactionId && $order->getId()) {
             try {
                 // process() rejects transactions that are unknown to Dintero or were made for another order
-                $this->paymentMethodFactory->create()->process($order->getIncrementId(), $transactionId);
+                $this->paymentMethodFactory->create()->processOrderTransaction($order, $transactionId);
             } catch (\Exception $e) {
                 $this->logger->error(sprintf(
                     'Could not process transaction %s for order #%s. Error: %s',
