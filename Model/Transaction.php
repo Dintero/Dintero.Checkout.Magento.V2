@@ -15,6 +15,7 @@ class Transaction extends \Magento\Framework\DataObject
         Client::STATUS_FAILED,
         Client::STATUS_DECLINED,
         Client::STATUS_UNKNOWN,
+        Client::STATUS_AUTHORIZATION_VOIDED,
     ];
 
     /**

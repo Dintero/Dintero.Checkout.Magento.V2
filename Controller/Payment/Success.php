@@ -99,10 +99,28 @@ class Success extends Action
             ->loadByIncrementId($this->getRequest()->getParam('merchant_reference'));
 
         $transactionId = $this->getRequest()->getParam('transaction_id');
+        if ($transactionId !== null
+            && (!is_string($transactionId) || !preg_match('/^[A-Za-z0-9._-]+$/', $transactionId))
+        ) {
+            $this->messageManager->addErrorMessage(__('Payment failed'));
+            return $result->setPath('checkout/cart');
+        }
 
         // processing standard checkout
         if ($transactionId && $order->getId()) {
-            $this->paymentMethodFactory->create()->process($order->getIncrementId(), $transactionId);
+            try {
+                // process() rejects transactions that are unknown to Dintero or were made for another order
+                $this->paymentMethodFactory->create()->process($order->getIncrementId(), $transactionId);
+            } catch (\Exception $e) {
+                $this->logger->error(sprintf(
+                    'Could not process transaction %s for order #%s. Error: %s',
+                    $transactionId,
+                    $order->getIncrementId(),
+                    $e->getMessage()
+                ));
+                $this->messageManager->addErrorMessage(__('Payment failed'));
+                return $result->setPath('checkout/cart');
+            }
         }
 
         // processing express and embedded checkout
@@ -110,6 +128,17 @@ class Success extends Action
 
             try {
                 $order = $this->createOrder->createFromTransaction($this->checkoutSession->getQuote(), $transactionId);
+            } catch (\Dintero\Checkout\Exception\PaymentReleasedException $e) {
+                $this->logger->error(sprintf(
+                    'No order created for transaction %s. Reason: %s',
+                    $transactionId,
+                    $e->getMessage()
+                ));
+                $this->messageManager->addErrorMessage(__(
+                    'We received your payment but could not complete your order because your cart has changed. '
+                    . 'The payment has been released or will be refunded, and our team will contact you if needed.'
+                ));
+                return $result->setPath('checkout/cart');
             } catch (\Dintero\Checkout\Exception\PaymentException $e) {
                 $this->logger->error(sprintf(
                     'Could not create order from transaction %s. Error: %s',
@@ -129,21 +158,22 @@ class Success extends Action
             }
         }
 
-        if ($order->getId()) {
+        if ($order->getId() && $transactionId) {
             $this->checkoutSession->setLastSuccessQuoteId($order->getQuoteId())
                 ->setLastQuoteId($order->getQuoteId())
                 ->setLastOrderId($order->getId())
                 ->setLastRealOrderId($order->getIncrementId())
                 ->setLastOrderStatus($order->getStatus());
-        }
-
-        if ($order->getId() && $transactionId) {
             return $result->setPath('checkout/onepage/success');
         }
 
         /** @var \Magento\Sales\Model\Order\Payment $payment */
         $payment = $order->getPayment();
-        if ($order->getId() && $order->canCancel() && !$payment->getAuthorizationTransaction()) {
+        if ($order->getId()
+            && $this->isOwnPendingDinteroOrder($order)
+            && $order->canCancel()
+            && !$payment->getAuthorizationTransaction()
+        ) {
 
             if ($sessionId = $order->getPayment()->getAdditionalInformation('session_id')) {
                 $this->client->cancelSession($sessionId);
@@ -162,5 +192,30 @@ class Success extends Action
         }
         $this->messageManager->addErrorMessage(__('Payment failed'));
         return $result->setPath('checkout/cart');
+    }
+
+    /**
+     * Check that the order is this visitor's own Dintero order that still awaits payment.
+     *
+     * Without a provider transaction id the request is unauthenticated, so only act on the order
+     * this visitor's checkout session has just placed, paid with Dintero and still awaiting payment.
+     *
+     * @param \Magento\Sales\Model\Order $order
+     * @return bool
+     */
+    private function isOwnPendingDinteroOrder(\Magento\Sales\Model\Order $order): bool
+    {
+        $lastRealOrderId = (string)$this->checkoutSession->getLastRealOrderId();
+        $payment = $order->getPayment();
+
+        return $lastRealOrderId !== ''
+            && hash_equals($lastRealOrderId, (string)$order->getIncrementId())
+            && $payment
+            && $payment->getMethod() === \Dintero\Checkout\Model\Dintero::METHOD_CODE
+            && in_array(
+                $order->getState(),
+                [\Magento\Sales\Model\Order::STATE_NEW, \Magento\Sales\Model\Order::STATE_PENDING_PAYMENT],
+                true
+            );
     }
 }

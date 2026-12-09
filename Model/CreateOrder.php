@@ -20,9 +20,51 @@ use Magento\Customer\Api\CustomerRepositoryInterface;
 use Magento\Sales\Api\InvoiceRepositoryInterface;
 use Magento\Sales\Model\Order\Payment\Transaction\Builder;
 use Magento\Sales\Api\OrderRepositoryInterface;
+use Magento\Framework\App\ObjectManager as AppObjectManager;
+use Magento\Framework\Lock\LockManagerInterface;
+use Magento\Framework\Notification\NotifierInterface;
+use Magento\Sales\Model\OrderFactory;
+use Psr\Log\LoggerInterface;
+use Magento\Framework\App\CacheInterface;
+use Dintero\Checkout\Exception\PaymentReleasedException;
 
 class CreateOrder
 {
+    /**
+     * Seconds to wait for a concurrent request creating the same order
+     */
+    private const LOCK_TIMEOUT = 15;
+
+    /**
+     * Seconds during which a payment without order is not reported to the admin again
+     */
+    private const ALERT_TTL = 604800;
+
+    /**
+     * @var CacheInterface
+     */
+    private $cache;
+
+    /**
+     * @var LockManagerInterface
+     */
+    private $lockManager;
+
+    /**
+     * @var OrderFactory
+     */
+    private $orderFactory;
+
+    /**
+     * @var NotifierInterface
+     */
+    private $notifier;
+
+    /**
+     * @var LoggerInterface
+     */
+    private $logger;
+
     /**
      * @var Client $apiClient
      */
@@ -122,6 +164,11 @@ class CreateOrder
      * @param OrderRepositoryInterface $orderRepository
      * @param DinteroFactory $paymentMethodFactory
      * @param TransactionFactory $dinteroTransactionFactory
+     * @param LockManagerInterface|null $lockManager
+     * @param OrderFactory|null $orderFactory
+     * @param NotifierInterface|null $notifier
+     * @param LoggerInterface|null $logger
+     * @param CacheInterface|null $cache
      */
     public function __construct(
         Client $apiClient,
@@ -139,8 +186,18 @@ class CreateOrder
         ObjectManagerInterface $objectManager,
         OrderRepositoryInterface $orderRepository,
         DinteroFactory $paymentMethodFactory,
-        TransactionFactory $dinteroTransactionFactory
+        TransactionFactory $dinteroTransactionFactory,
+        ?LockManagerInterface $lockManager = null,
+        ?OrderFactory $orderFactory = null,
+        ?NotifierInterface $notifier = null,
+        ?LoggerInterface $logger = null,
+        ?CacheInterface $cache = null
     ) {
+        $this->cache = $cache ?? AppObjectManager::getInstance()->get(CacheInterface::class);
+        $this->lockManager = $lockManager ?? AppObjectManager::getInstance()->get(LockManagerInterface::class);
+        $this->orderFactory = $orderFactory ?? AppObjectManager::getInstance()->get(OrderFactory::class);
+        $this->notifier = $notifier ?? AppObjectManager::getInstance()->get(NotifierInterface::class);
+        $this->logger = $logger ?? AppObjectManager::getInstance()->get(LoggerInterface::class);
         $this->apiClient = $apiClient;
         $this->cartManagement = $cartManagement;
         $this->quoteFactory = $quoteFactory;
@@ -195,8 +252,15 @@ class CreateOrder
     }
 
     /**
+     * Create the order for a Dintero transaction from the given quote (the shopper's return)
+     *
+     * The quote is the visitor's own session quote and must be the quote the transaction was made for.
+     * Another quote is never swapped in by the transaction's reference: that would hand another shopper's
+     * cart and order to whoever holds the transaction id.
+     *
      * @param \Magento\Quote\Model\Quote $quote
      * @param string $transactionId
+     * @return \Magento\Sales\Api\Data\OrderInterface
      * @throws LocalizedException
      * @throws NoSuchEntityException
      * @throws \Magento\Framework\Exception\AlreadyExistsException
@@ -205,39 +269,185 @@ class CreateOrder
      */
     public function createFromTransaction($quote, $transactionId)
     {
-        $transactionData = $this->apiClient->getTransaction($transactionId, $quote->getStoreId());
-        if (isset($transactionData['error'])) {
+        $transactionData = $this->fetchTransaction($transactionId, $quote->getStoreId());
+
+        if (!$quote->getId()
+            || (string)$quote->getReservedOrderId() !== (string)$transactionData['merchant_reference']
+        ) {
+            throw new LocalizedException(__(
+                'Transaction %1 does not belong to the current quote.',
+                $transactionId
+            ));
+        }
+
+        return $this->createForTransaction($quote, $transactionId, $transactionData);
+    }
+
+    /**
+     * Create the order for a Dintero transaction from the quote the transaction names (Dintero callbacks)
+     *
+     * The quote is resolved from the transaction's own merchant_reference as returned by the Dintero API, never
+     * from the request. It may turn out to be inactive or gone; such payments are released or turned into a
+     * held order for review instead of failing the callback forever.
+     *
+     * @param string $transactionId
+     * @param int|string|null $storeId scope of the Dintero credentials; null means the current store
+     * @return \Magento\Sales\Api\Data\OrderInterface
+     * @throws LocalizedException
+     * @throws NoSuchEntityException
+     * @throws \Magento\Framework\Exception\AlreadyExistsException
+     * @throws \Magento\Payment\Gateway\Http\ClientException
+     * @throws \Magento\Payment\Gateway\Http\ConverterException
+     */
+    public function createFromTransactionReference($transactionId, $storeId = null)
+    {
+        $transactionData = $this->fetchTransaction($transactionId, $storeId);
+        $quote = $this->loadQuoteByReservedOrderId((string)$transactionData['merchant_reference']);
+
+        return $this->createForTransaction($quote, $transactionId, $transactionData, $storeId);
+    }
+
+    /**
+     * Fetch the transaction from Dintero; it must exist and name the reference it was made for
+     *
+     * @param string $transactionId
+     * @param int|string|null $storeId
+     * @return array
+     * @throws \Exception
+     */
+    private function fetchTransaction($transactionId, $storeId): array
+    {
+        $transactionData = $this->apiClient->getTransaction($transactionId, $storeId);
+        if (!is_array($transactionData) || isset($transactionData['error'])) {
             throw new \Exception(__('Transaction is invalid'));
         }
 
-        if ($quote->getReservedOrderId() && $quote->getReservedOrderId() != $transactionData['merchant_reference']) {
-            $quote = $this->quoteFactory->create();
-            $this->quoteResource->load($quote, $transactionData['merchant_reference'], 'reserved_order_id');
+        if (empty($transactionData['id']) || (string)($transactionData['merchant_reference'] ?? '') === '') {
+            throw new LocalizedException(__('Transaction %1 is invalid.', $transactionId));
         }
 
-        if (!$quote->getId()) {
-            throw new \Exception(__('Quote not found'));
-        }
+        return $transactionData;
+    }
+
+    /**
+     * Create the order for the transaction from the quote it was made for (empty quote when it no longer exists)
+     *
+     * @param \Magento\Quote\Model\Quote $quote
+     * @param string $transactionId
+     * @param array $transactionData
+     * @param int|string|null $fallbackStoreId store scope for Dintero calls when the quote no longer exists
+     * @return \Magento\Sales\Api\Data\OrderInterface
+     * @throws \Exception
+     */
+    private function createForTransaction($quote, $transactionId, array $transactionData, $fallbackStoreId = null)
+    {
+        $merchantReference = (string)$transactionData['merchant_reference'];
 
         /** @var \Dintero\Checkout\Model\Transaction $dinteroTransaction */
         $dinteroTransaction = $this->dinteroTransactionFactory->create()->setData($transactionData);
+        $storeId = $quote->getId() ? $quote->getStoreId() : $fallbackStoreId;
 
-        if ($dinteroTransaction->isCancelled()) {
-            throw new \Dintero\Checkout\Exception\PaymentCancelException(__(
-                'Cannot create order from transactions %1. Transaction status: %2',
-                $dinteroTransaction->getId(),
-                $dinteroTransaction->getStatus()
-            ));
+        /*
+         * The success return and the Dintero callback can arrive at the same time for the same payment.
+         * Serialize them per reference so exactly one order is created and the other request gets that order.
+         */
+        $lockName = 'dintero_create_order_' . $merchantReference;
+        if (!$this->lockManager->lock($lockName, self::LOCK_TIMEOUT)) {
+            throw new LocalizedException(__('Order %1 is being created, please try again.', $merchantReference));
         }
 
-        if ($dinteroTransaction->isFailed()) {
-            throw new \Dintero\Checkout\Exception\PaymentException(__(
-                'Cannot create order from transactions %1. Transaction status: %2',
-                $dinteroTransaction->getId(),
-                $dinteroTransaction->getStatus()
-            ));
-        }
+        try {
+            $existingOrder = $this->orderFactory->create()->loadByIncrementId($merchantReference);
+            if ($existingOrder->getId()) {
+                $existingTransId = (string)($existingOrder->getPayment()
+                    ? $existingOrder->getPayment()->getLastTransId()
+                    : '');
 
+                if ($existingTransId === (string)$transactionData['id']) {
+                    return $this->orderRepository->get($existingOrder->getId());
+                }
+
+                if ($existingTransId !== '') {
+                    if ($dinteroTransaction->isCancelled() || $dinteroTransaction->isFailed()) {
+                        throw new \Dintero\Checkout\Exception\PaymentException((string)__(
+                            'Transaction %1 for already paid order %2 has status %3.',
+                            $transactionId,
+                            $merchantReference,
+                            $dinteroTransaction->getStatus()
+                        ));
+                    }
+
+                    // a second payment for a reference that is already paid by another transaction
+                    $this->releaseUnmatchedPayment(
+                        $dinteroTransaction,
+                        $storeId,
+                        sprintf('order %s is already paid by transaction %s', $merchantReference, $existingTransId)
+                    );
+                }
+
+                // the order exists without a Dintero transaction yet (redirect flow): not ours to decide here
+                throw new LocalizedException(__(
+                    'Order %1 already exists for another transaction than %2.',
+                    $merchantReference,
+                    $transactionId
+                ));
+            }
+
+            // a transaction that already backs another order is a replay: refuse, never release it
+            $this->assertTransactionNotUsed((string)$transactionData['id']);
+
+            if ($dinteroTransaction->isCancelled()) {
+                throw new \Dintero\Checkout\Exception\PaymentCancelException((string)__(
+                    'Cannot create order from transactions %1. Transaction status: %2',
+                    $dinteroTransaction->getId(),
+                    $dinteroTransaction->getStatus()
+                ));
+            }
+
+            if ($dinteroTransaction->isFailed()) {
+                throw new \Dintero\Checkout\Exception\PaymentException((string)__(
+                    'Cannot create order from transactions %1. Transaction status: %2',
+                    $dinteroTransaction->getId(),
+                    $dinteroTransaction->getStatus()
+                ));
+            }
+
+            // the cart is gone (merged into the customer's cart on login, cleaned up) or empty: nothing to order
+            if (!$quote->getId() || !$quote->getAllVisibleItems()) {
+                $this->releaseUnmatchedPayment(
+                    $dinteroTransaction,
+                    $storeId,
+                    sprintf('cart %s no longer exists or has no items', $merchantReference)
+                );
+            }
+
+            /*
+             * In core an inactive cart that still has items has been merged into another live cart
+             * (QuoteManagement::assignCustomer, GraphQL mergeCarts). The customer paid, so the order is created,
+             * but held for review because the same goods may be ordered again from the live cart.
+             */
+            $forReview = !$this->isQuoteActive((int)$quote->getId());
+
+            return $this->submitFromTransaction($quote, $transactionId, $transactionData, $forReview);
+        } finally {
+            $this->lockManager->unlock($lockName);
+        }
+    }
+
+    /**
+     * Convert the validated quote into an order for the transaction (runs under the per-reference lock)
+     *
+     * @param \Magento\Quote\Model\Quote $quote
+     * @param string $transactionId
+     * @param array $transactionData
+     * @param bool $forReview the quote is inactive: create the order on hold, never invoice an authorization
+     * @return \Magento\Sales\Api\Data\OrderInterface
+     * @throws \Exception
+     */
+    private function submitFromTransaction($quote, $transactionId, array $transactionData, bool $forReview = false)
+    {
+        /** @var \Dintero\Checkout\Model\Transaction $dinteroTransaction */
+        $dinteroTransaction = $this->dinteroTransactionFactory->create()->setData($transactionData);
 
         // populating billing address with data from dintero
         $this->addressMapperFactory
@@ -251,7 +461,10 @@ class CreateOrder
                 ->map();
         }
 
-        if ($quote->getShippingAddress()->getId() && $dinteroTransaction->getData('shipping_option/id')) {
+        if (!$forReview
+            && $quote->getShippingAddress()->getId()
+            && $dinteroTransaction->getData('shipping_option/id')
+        ) {
             $quote->getShippingAddress()->setShippingMethod($dinteroTransaction->getData('shipping_option/id'));
         }
 
@@ -263,7 +476,14 @@ class CreateOrder
 
         $quote->getPayment()->setMethod(Dintero::METHOD_CODE);
         $this->updateCustomerInfo($quote);
-        $quote->collectTotals();
+        if (!$forReview) {
+            $quote->collectTotals();
+        }
+        /*
+         * An inactive quote keeps the totals it had when it was paid; recollecting them now could apply
+         * expired price rules or coupons and void a payment that was correct.
+         */
+        $this->assertTransactionCoversQuote($quote, $dinteroTransaction);
         $this->quoteResource->save($quote);
 
         /** @var Order $order */
@@ -282,7 +502,10 @@ class CreateOrder
 
         $transaction->setIsClosed($dinteroTransaction->getStatus() == Client::STATUS_CAPTURED)->save();
 
-        if ($this->canInvoice($order, $dinteroTransaction)) {
+        // for review only money Dintero already captured is booked; an authorization waits for the admin
+        if ($this->canInvoice($order, $dinteroTransaction)
+            && (!$forReview || $dinteroTransaction->getStatus() == Client::STATUS_CAPTURED)
+        ) {
             $this->processInvoice($order, $transaction);
         }
 
@@ -295,7 +518,198 @@ class CreateOrder
             $paymentMethodInstance->sendOrderEmail($order, !$order->getEmailSent());
         }
 
+        if ($forReview) {
+            $this->holdForReview((int)$order->getId(), (string)$quote->getId(), (string)$dinteroTransaction->getId());
+        }
+
         return $this->orderRepository->get($order->getId());
+    }
+
+    /**
+     * Put an order created from an inactive (most likely merged) cart on hold and tell the admin why
+     *
+     * @param int $orderId
+     * @param string $quoteId
+     * @param string $transactionId
+     * @return void
+     */
+    private function holdForReview(int $orderId, string $quoteId, string $transactionId): void
+    {
+        $comment = (string)__(
+            'Created from inactive cart %1 for Dintero transaction %2. The cart was probably merged into another '
+            . 'cart of this customer: check for a duplicate order before shipping, then release the hold or '
+            . 'cancel the order.',
+            $quoteId,
+            $transactionId
+        );
+
+        /** @var Order $order */
+        $order = $this->orderRepository->get($orderId);
+        if ($order->canHold()) {
+            $order->hold();
+        }
+        $order->addCommentToStatusHistory($comment);
+        $this->orderRepository->save($order);
+
+        $this->logger->warning(sprintf('Dintero order %s held for review: %s', $order->getIncrementId(), $comment));
+        $this->notifier->addMajor(
+            (string)__('Dintero order %1 is on hold for review', $order->getIncrementId()),
+            $comment
+        );
+    }
+
+    /**
+     * The quote may have changed after the Dintero session was paid (e.g. items added in another tab),
+     * so the order must not be created, invoiced or captured for more than Dintero actually authorized.
+     * Amounts are exchanged with Dintero in base currency minor units (see Client::initSession/initCheckout).
+     *
+     * @param \Magento\Quote\Model\Quote $quote
+     * @param \Magento\Framework\DataObject $dinteroTransaction
+     * @throws LocalizedException
+     */
+    private function assertTransactionCoversQuote(
+        \Magento\Quote\Model\Quote $quote,
+        \Magento\Framework\DataObject $dinteroTransaction
+    ): void {
+        $rawAmount = $dinteroTransaction->getData('amount');
+        $expectedAmount = (int)round((float)$quote->getBaseGrandTotal() * 100);
+        $currency = (string)$dinteroTransaction->getData('currency');
+
+        if (!is_numeric($rawAmount)
+            || abs($expectedAmount - (int)round((float)$rawAmount)) > Dintero::AMOUNT_TOLERANCE
+            || strcasecmp($currency, (string)$quote->getBaseCurrencyCode()) !== 0
+        ) {
+            $this->releaseUnmatchedPayment(
+                $dinteroTransaction,
+                $quote->getStoreId(),
+                sprintf(
+                    'the total of cart %s is %d %s',
+                    $quote->getReservedOrderId(),
+                    $expectedAmount,
+                    $quote->getBaseCurrencyCode()
+                )
+            );
+        }
+    }
+
+    /**
+     * Release a payment for which no order will be created.
+     *
+     * Voids an uncaptured authorization at Dintero, and asks an admin to refund anything that was
+     * already captured (refunds are never automatic).
+     *
+     * Always ends with PaymentReleasedException, which every caller treats as handled (no callback retry).
+     *
+     * @param \Magento\Framework\DataObject $dinteroTransaction
+     * @param int|string|null $storeId
+     * @param string $reason why no order is created
+     * @return void
+     * @throws PaymentReleasedException
+     */
+    private function releaseUnmatchedPayment(
+        \Magento\Framework\DataObject $dinteroTransaction,
+        $storeId,
+        string $reason
+    ): void {
+        $transactionId = (string)$dinteroTransaction->getId();
+        $status = (string)$dinteroTransaction->getStatus();
+        $email = (string)($dinteroTransaction->getData('billing_address/email')
+            ?: $dinteroTransaction->getData('shipping_address/email'));
+        $details = sprintf(
+            'Dintero transaction %s (reference %s, status %s, amount %s %s, customer %s) has no order: %s.',
+            $transactionId,
+            (string)$dinteroTransaction->getData('merchant_reference'),
+            $status,
+            is_scalar($dinteroTransaction->getData('amount')) ? $dinteroTransaction->getData('amount') : 'n/a',
+            (string)$dinteroTransaction->getData('currency'),
+            $email !== '' ? $email : 'unknown',
+            $reason
+        );
+
+        $voided = false;
+        if ($status === Client::STATUS_AUTHORIZED) {
+            try {
+                $response = $this->apiClient->voidTransaction($transactionId, $storeId);
+                if (is_array($response) && isset($response['error'])) {
+                    throw new LocalizedException(__('Void refused: %1', json_encode($response['error'])));
+                }
+                $voided = true;
+                $this->logger->critical($details . ' The authorization was voided.');
+            } catch (\Exception $e) {
+                $details .= ' Voiding the authorization failed: ' . $e->getMessage() . '.';
+            }
+        }
+
+        // CAPTURED, PARTIALLY_CAPTURED and ON_HOLD (risk review) are never released automatically
+        if (!$voided) {
+            $this->logger->critical($details . ' Manual action needed.');
+            // callbacks are retried: alert the admin only once per transaction
+            $alertKey = 'dintero_orphan_' . sha1($transactionId);
+            if (!$this->cache->load($alertKey)) {
+                $this->notifier->addMajor(
+                    (string)__('Dintero payment %1 has no order', $transactionId),
+                    $details . ' Void or refund it in the Dintero backoffice and contact the customer.'
+                );
+                $this->cache->save('1', $alertKey, [], self::ALERT_TTL);
+            }
+        }
+
+        throw new PaymentReleasedException((string)__(
+            'No order was created for Dintero transaction %1: %2.',
+            $transactionId,
+            $reason
+        ));
+    }
+
+    /**
+     * Load a quote by the reference the transaction was made for (fresh instance; empty when none exists)
+     *
+     * @param string $reservedOrderId
+     * @return \Magento\Quote\Model\Quote
+     */
+    private function loadQuoteByReservedOrderId(string $reservedOrderId)
+    {
+        $quote = $this->quoteFactory->create();
+        $this->quoteResource->load($quote, $reservedOrderId, 'reserved_order_id');
+
+        return $quote;
+    }
+
+    /**
+     * A Dintero transaction may back exactly one order
+     *
+     * @param string $transactionId
+     * @return void
+     * @throws LocalizedException
+     */
+    private function assertTransactionNotUsed(string $transactionId): void
+    {
+        $connection = $this->quoteResource->getConnection();
+        $select = $connection->select()
+            ->from($this->quoteResource->getTable('sales_order_payment'), ['entity_id'])
+            ->where('last_trans_id = ?', $transactionId)
+            ->orWhere('cc_trans_id = ?', $transactionId)
+            ->limit(1);
+
+        if ($connection->fetchOne($select)) {
+            throw new LocalizedException(__('Transaction %1 is already used by another order.', $transactionId));
+        }
+    }
+
+    /**
+     * Read the quote's active flag from the database; the quote object passed in may be stale
+     *
+     * @param int $quoteId
+     * @return bool
+     */
+    private function isQuoteActive(int $quoteId): bool
+    {
+        $connection = $this->quoteResource->getConnection();
+        $select = $connection->select()
+            ->from($this->quoteResource->getMainTable(), ['is_active'])
+            ->where($this->quoteResource->getIdFieldName() . ' = ?', $quoteId);
+
+        return (bool)$connection->fetchOne($select);
     }
 
     /**

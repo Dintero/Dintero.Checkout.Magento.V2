@@ -134,10 +134,7 @@ class ExpressCallback implements \Dintero\Checkout\Api\ExpressCallbackInterface
             $quote = $this->quoteFactory->create();
             $this->quoteResource->load($quote, $request->getMerchantReference(), 'reserved_order_id');
 
-            if (!$quote->getIsActive()) {
-                throw new \Exception(__('Quote is not valid'));
-            }
-            $this->createOrder->createFromTransaction($quote, $request->getId());
+            $this->createOrder->createFromTransactionReference($request->getId(), $quote->getStoreId());
             return;
         } catch (\Dintero\Checkout\Exception\PaymentCancelException $e) {
             $this->logger->info(sprintf(
@@ -147,8 +144,10 @@ class ExpressCallback implements \Dintero\Checkout\Api\ExpressCallbackInterface
             ));
 
             // clear session id as after canceled payment session has to be re-initialized
-            $quote->getPayment()->unsAdditionalInformation('id');
-            $this->quoteResource->save($quote);
+            if (isset($quote) && $quote->getId()) {
+                $quote->getPayment()->unsAdditionalInformation('id');
+                $this->quoteResource->save($quote);
+            }
 
         } catch (\Dintero\Checkout\Exception\PaymentException $e) {
             $this->logger->info(sprintf(

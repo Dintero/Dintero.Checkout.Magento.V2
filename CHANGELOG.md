@@ -1,5 +1,17 @@
 # Changelog
 
+1.8.33
+- callbacks now resolve the quote from the transaction's merchant_reference as returned by the Dintero API instead of trusting request data;
+- prevented duplicate orders when the success return and the callback arrive at the same time; a Dintero transaction can back only one order;
+- validated that the transaction amount covers the quote; when the cart changed after payment, no order is created, the authorization is voided and a captured amount is reported to the admin for refund;
+- orders created from an inactive (merged) cart are put on hold for admin review;
+- verified that a transaction belongs to the order before processing it;
+- success page: validated the transaction id format and show an error instead of failing when the transaction cannot be processed;
+- success page: only the shopper's own pending Dintero order is cancelled;
+- AUTHORIZATION_VOIDED is now treated as a failed transaction status;
+- transaction and session ids are URL-encoded in Dintero API requests;
+- updated the plugin version reported to Dintero (Dintero-System-Plugin-Version header);
+
 1.8.32
 - fixed online capture/refund item grouping: items are now keyed by order item id; previously unsaved invoice items (null id) collapsed all products into a single line and caused a "null as array offset" error on PHP 8.5, and bundle children were grouped by the invoice/creditmemo id;
 

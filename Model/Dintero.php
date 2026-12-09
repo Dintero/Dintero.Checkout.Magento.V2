@@ -354,6 +354,18 @@ class Dintero extends AbstractMethod
 
         $this->getResponse()->setData($this->client->getTransaction($transactionId, $order->getStoreId()));
 
+        /*
+         * The transaction id comes from the request. Only act on a transaction Dintero knows and that was
+         * made for this very order; an unknown or foreign transaction must never decline or alter the order.
+         */
+        if (!$this->getResponse()->getId()
+            || (string)$this->getResponse()->getMerchantReference() !== (string)$order->getIncrementId()
+        ) {
+            throw new LocalizedException(
+                __('Transaction %1 does not belong to order #%2.', $transactionId, $order->getIncrementId())
+            );
+        }
+
         // if payment has transaction that means that it was already processed
         if ($payment->getLastTransId()) {
             $this->processTransaction($payment);
