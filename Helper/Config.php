@@ -279,11 +279,17 @@ class Config extends AbstractHelper
     /**
      * Retrieving callback url
      *
+     * The URL names the store (___store when the store code is not part of URLs), so that the server-to-server
+     * callback is handled in the store of the order: increment ids are unique per store only.
+     *
+     * @param string|null $storeCode store of the order; null means the current store
      * @return string
      */
-    public function getCallbackUrl()
+    public function getCallbackUrl($storeCode = null)
     {
         return $this->_getUrl('dintero/payment/response', [
+            '_scope' => $storeCode,
+            '_scope_to_url' => true,
             '_query' => [
                 'method' => 'POST',
                 'delay_callback' => self::DEFAULT_CALLBACK_DELAY,
