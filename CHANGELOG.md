@@ -2,14 +2,17 @@
 
 1.8.33
 - callbacks now resolve the quote from the transaction's merchant_reference as returned by the Dintero API instead of trusting request data;
+- a transaction is only turned into an order while the cart is still on the Dintero session it was paid in (both ids taken server side); a payment from a superseded session is released instead; the request-supplied session id check in the embedded/express callbacks was removed;
+- a cancelled payment clears the cart's Dintero session on every path (success return and callbacks), so a new session is initialized;
 - prevented duplicate orders when the success return and the callback arrive at the same time; a Dintero transaction can back only one order;
 - validated that the transaction amount covers the quote; when the cart changed after payment, no order is created, the authorization is voided and a captured amount is reported to the admin for refund;
 - orders created from an inactive (merged) cart are put on hold for admin review;
 - verified that a transaction belongs to the order before processing it;
+- an order that already has a payment transaction is only updated by that same Dintero transaction; another transaction with the same merchant reference (e.g. a retried session) can no longer capture or decline it;
 - success page: validated the transaction id format and show an error instead of failing when the transaction cannot be processed;
 - success page: only the shopper's own pending Dintero order is cancelled;
-- AUTHORIZATION_VOIDED is now treated as a failed transaction status;
-- transaction and session ids are URL-encoded in Dintero API requests;
+- AUTHORIZATION_VOIDED is now treated as a failed transaction status, both when creating an order from a transaction and on the standard checkout return/callback, so a voided authorization declines the order instead of placing it;
+- every id interpolated into a Dintero URL path (transaction, session and account ids) is now URL-encoded, including capture, refund, void, session update/cancel, auth token requests and the admin backoffice transaction link;
 - updated the plugin version reported to Dintero (Dintero-System-Plugin-Version header);
 
 1.8.32

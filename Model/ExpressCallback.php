@@ -130,25 +130,15 @@ class ExpressCallback implements \Dintero\Checkout\Api\ExpressCallbackInterface
                 return;
             }
 
-            /** @var \Magento\Quote\Model\Quote $quote */
-            $quote = $this->quoteFactory->create();
-            $this->quoteResource->load($quote, $request->getMerchantReference(), 'reserved_order_id');
-
-            $this->createOrder->createFromTransactionReference($request->getId(), $quote->getStoreId());
+            $this->createOrder->createFromTransactionReference($request->getId());
             return;
         } catch (\Dintero\Checkout\Exception\PaymentCancelException $e) {
+            // CreateOrder already cleared the cart's Dintero session so that a new one is initialized
             $this->logger->info(sprintf(
                 'Payment failed for order %s. Reason: %s',
                 $request->getMerchantReference(),
                 $e->getMessage()
             ));
-
-            // clear session id as after canceled payment session has to be re-initialized
-            if (isset($quote) && $quote->getId()) {
-                $quote->getPayment()->unsAdditionalInformation('id');
-                $this->quoteResource->save($quote);
-            }
-
         } catch (\Dintero\Checkout\Exception\PaymentException $e) {
             $this->logger->info(sprintf(
                 'Payment failed. Order id: %s. Reason: %s. Request Body: %s',

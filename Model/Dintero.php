@@ -225,7 +225,8 @@ class Dintero extends AbstractMethod
     protected $failedTransactionStatuses = [
         Client::STATUS_FAILED,
         Client::STATUS_DECLINED,
-        Client::STATUS_UNKNOWN
+        Client::STATUS_UNKNOWN,
+        Client::STATUS_AUTHORIZATION_VOIDED,
     ];
 
     /**
@@ -354,10 +355,6 @@ class Dintero extends AbstractMethod
 
         $this->getResponse()->setData($this->client->getTransaction($transactionId, $order->getStoreId()));
 
-        /*
-         * The transaction id comes from the request. Only act on a transaction Dintero knows and that was
-         * made for this very order; an unknown or foreign transaction must never decline or alter the order.
-         */
         if (!$this->getResponse()->getId()
             || (string)$this->getResponse()->getMerchantReference() !== (string)$order->getIncrementId()
         ) {
@@ -368,6 +365,12 @@ class Dintero extends AbstractMethod
 
         // if payment has transaction that means that it was already processed
         if ($payment->getLastTransId()) {
+            if ((string)$this->getResponse()->getId() !== $this->getBaseTransactionId($payment->getLastTransId())) {
+                throw new LocalizedException(
+                    __('Transaction %1 is not the transaction of order #%2.', $transactionId, $order->getIncrementId())
+                );
+            }
+
             $this->processTransaction($payment);
             return;
         }
@@ -469,6 +472,23 @@ class Dintero extends AbstractMethod
         } catch (\Exception $e) {
             $this->_logger->error($e->getMessage());
         }
+    }
+
+    /**
+     * Dintero transaction id behind a stored Magento transaction id
+     *
+     * Magento derives ids such as "<id>-capture" or "<id>-void" from the Dintero id for follow-up
+     * transactions; Dintero ids themselves never contain "-".
+     *
+     * @param string $storedTransactionId
+     * @return string
+     */
+    private function getBaseTransactionId($storedTransactionId): string
+    {
+        $storedTransactionId = (string)$storedTransactionId;
+        $endPosition = strpos($storedTransactionId, '-');
+
+        return $endPosition === false ? $storedTransactionId : substr($storedTransactionId, 0, $endPosition);
     }
 
     /**

@@ -125,29 +125,14 @@ class EmbeddedCallback implements \Dintero\Checkout\Api\EmbeddedCallbackInterfac
                 return;
             }
 
-            /** @var \Magento\Quote\Model\Quote $quote */
-            $quote = $this->quoteFactory->create();
-            $this->quoteResource->load($quote, $request->getMerchantReference(), 'reserved_order_id');
-
-            if ($quote->getId()) {
-                $sessionId = $quote->getPayment()->getAdditionalInformation('id');
-                if (!$sessionId || $sessionId != $request->getSessionId()) {
-                    throw new \Exception(__('Quote is not valid'));
-                }
-            }
-
-            $this->createOrder->createFromTransactionReference($request->getId(), $quote->getStoreId());
+            $this->createOrder->createFromTransactionReference($request->getId());
         } catch (\Dintero\Checkout\Exception\PaymentCancelException $e) {
+            // CreateOrder already cleared the cart's Dintero session so that a new one is initialized
             $this->logger->info(sprintf(
                 'Payment cancelled for order %s. Reason: %s',
                 $request->getMerchantReference(),
                 $e->getMessage()
             ));
-            // clear session as after canceled payment session has to be re-initialized
-            if (isset($quote) && $quote->getId()) {
-                $quote->getPayment()->unsAdditionalInformation('id');
-                $this->quoteResource->save($quote);
-            }
         } catch (\Dintero\Checkout\Exception\PaymentException $e) {
             $this->logger->info(sprintf(
                 'Payment declined for order %s. Reason: %s',

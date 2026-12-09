@@ -465,7 +465,7 @@ class Client
         }
 
         $request = $this->initRequest(
-            $this->getCheckoutApiUri(sprintf('sessions/%s', $sessionId)),
+            $this->getCheckoutApiUri(sprintf('sessions/%s', rawurlencode((string)$sessionId))),
             $this->getToken()
         )->setBody($requestData)
             ->setMethod(DinteroHpClient::METHOD_PUT);
@@ -518,10 +518,9 @@ class Client
      */
     private function getAccessToken()
     {
-        $accountsUrl = $this->getApiUri(sprintf('accounts/%s', $this->configHelper->getFullAccountId($this->scope)));
-        $accessTokenUrl = $this->getApiUri(
-            sprintf('accounts/%s/auth/token', $this->configHelper->getFullAccountId($this->scope))
-        );
+        $accountId = rawurlencode((string)$this->configHelper->getFullAccountId($this->scope));
+        $accountsUrl = $this->getApiUri(sprintf('accounts/%s', $accountId));
+        $accessTokenUrl = $this->getApiUri(sprintf('accounts/%s/auth/token', $accountId));
 
         $request = $this->initRequest($accessTokenUrl)
             ->setAuthUsername($this->configHelper->getClientId($this->scope))
@@ -979,7 +978,7 @@ class Client
                 $this->prepareSalesItems($payment->getSalesDocument()) : $this->prepareItems($payment->getOrder())
         ];
 
-        $endpoint = $this->getCheckoutApiUri(sprintf('transactions/%s/capture', $transactionId));
+        $endpoint = $this->getCheckoutApiUri(sprintf('transactions/%s/capture', rawurlencode((string)$transactionId)));
         $request = $this->initRequest($endpoint, $this->getToken())
             ->setBody($requestData);
 
@@ -1009,7 +1008,7 @@ class Client
             'items' => $this->prepareSalesItems($payment->getSalesDocument())
         ];
 
-        $endpoint = $this->getCheckoutApiUri(sprintf('transactions/%s/refund', $transactionId));
+        $endpoint = $this->getCheckoutApiUri(sprintf('transactions/%s/refund', rawurlencode((string)$transactionId)));
 
         $request = $this->initRequest($endpoint, $this->getToken())
             ->setBody($requestData);
@@ -1029,7 +1028,7 @@ class Client
     {
         $transactionId = $payment->getParentTransactionId() ?: $payment->getLastTransId();
         $this->scope = $payment->getOrder()->getStoreId();
-        $endpoint = $this->getCheckoutApiUri(sprintf('transactions/%s/void', rawurlencode((string) $transactionId)));
+        $endpoint = $this->getCheckoutApiUri(sprintf('transactions/%s/void', rawurlencode((string)$transactionId)));
         $request = $this->initRequest($endpoint, $this->getToken());
         return $this->client->placeRequest($request->build());
     }
@@ -1081,7 +1080,7 @@ class Client
     public function cancelSession($sessionId, $scopeCode = null)
     {
         $this->scope = $scopeCode;
-        $endpoint = $this->getCheckoutApiUri(sprintf('sessions/%s/cancel', $sessionId));
+        $endpoint = $this->getCheckoutApiUri(sprintf('sessions/%s/cancel', rawurlencode((string)$sessionId)));
         $request = $this->initRequest($endpoint, $this->getToken())
             ->setMethod(DinteroHpClient::METHOD_POST)
             ->setBody(null);

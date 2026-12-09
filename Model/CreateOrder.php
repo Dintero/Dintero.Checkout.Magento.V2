@@ -397,6 +397,12 @@ class CreateOrder
             $this->assertTransactionNotUsed((string)$transactionData['id']);
 
             if ($dinteroTransaction->isCancelled()) {
+                // a cancelled payment ends its Dintero session: the cart has to start a new one
+                if ($quote->getId() && $this->isQuoteOnTransactionSession($quote, $transactionData)) {
+                    $quote->getPayment()->unsAdditionalInformation('id');
+                    $this->quoteResource->save($quote);
+                }
+
                 throw new \Dintero\Checkout\Exception\PaymentCancelException((string)__(
                     'Cannot create order from transactions %1. Transaction status: %2',
                     $dinteroTransaction->getId(),
@@ -418,6 +424,18 @@ class CreateOrder
                     $dinteroTransaction,
                     $storeId,
                     sprintf('cart %s no longer exists or has no items', $merchantReference)
+                );
+            }
+
+            if (!$this->isQuoteOnTransactionSession($quote, $transactionData)) {
+                $this->releaseUnmatchedPayment(
+                    $dinteroTransaction,
+                    $storeId,
+                    sprintf(
+                        'cart %s is on another Dintero session than %s',
+                        $merchantReference,
+                        (string)($transactionData['session_id'] ?? 'n/a')
+                    )
                 );
             }
 
@@ -659,6 +677,27 @@ class CreateOrder
             $transactionId,
             $reason
         ));
+    }
+
+    /**
+     * Whether the quote is still on the Dintero session the transaction was paid in
+     *
+     * A quote without a stored session id has nothing to bind against and is accepted; the other checks
+     * (reference, amount, single use) still apply. A stored id must equal the transaction's session_id
+     * as returned by the Dintero API.
+     *
+     * @param \Magento\Quote\Model\Quote $quote
+     * @param array $transactionData
+     * @return bool
+     */
+    private function isQuoteOnTransactionSession($quote, array $transactionData): bool
+    {
+        $quoteSessionId = (string)$quote->getPayment()->getAdditionalInformation('id');
+        if ($quoteSessionId === '') {
+            return true;
+        }
+
+        return $quoteSessionId === (string)($transactionData['session_id'] ?? '');
     }
 
     /**
