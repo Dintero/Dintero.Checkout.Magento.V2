@@ -123,11 +123,17 @@ class Success extends Action
             return $result->setPath('checkout/cart');
         }
 
+        $isPaymentFailed = false;
+
         // processing standard checkout
         if ($transactionId && $order->getId()) {
             try {
                 // process() rejects transactions that are unknown to Dintero or were made for another order
-                $this->paymentMethodFactory->create()->processOrderTransaction($order, $transactionId);
+                $paymentMethod = $this->paymentMethodFactory->create();
+                $paymentMethod->processOrderTransaction($order, $transactionId);
+                $isPaymentFailed = $paymentMethod->isTransactionFailed();
+            } catch (\Dintero\Checkout\Exception\PaymentInProgressException $e) {
+                return $this->redirectPaymentInProgress($result, $transactionId, $e);
             } catch (\Exception $e) {
                 $this->logger->error(sprintf(
                     'Could not process transaction %s for order #%s. Error: %s',
@@ -145,6 +151,8 @@ class Success extends Action
 
             try {
                 $order = $this->createOrder->createFromTransaction($this->checkoutSession->getQuote(), $transactionId);
+            } catch (\Dintero\Checkout\Exception\PaymentInProgressException $e) {
+                return $this->redirectPaymentInProgress($result, $transactionId, $e);
             } catch (\Dintero\Checkout\Exception\PaymentReleasedException $e) {
                 $this->logger->error(sprintf(
                     'No order created for transaction %s. Reason: %s',
@@ -175,6 +183,11 @@ class Success extends Action
             }
         }
 
+        // a payment that was refused has cancelled the order without an exception
+        if ($order->getId() && $transactionId && $order->isCanceled()) {
+            return $this->redirectCancelledOrder($result, $order, $transactionId, $isPaymentFailed);
+        }
+
         if ($order->getId() && $transactionId) {
             $this->checkoutSession->setLastSuccessQuoteId($order->getQuoteId())
                 ->setLastQuoteId($order->getQuoteId())
@@ -200,14 +213,84 @@ class Success extends Action
                 ->setTransactionId(null)
                 ->cancel();
 
-            $quote = $this->quoteFactory->create()->loadByIdWithoutStore($order->getQuoteId());
-            $quote->setIsActive(true)->setReservedOrderId(null)->save();
-            $this->checkoutSession->replaceQuote($quote);
+            $this->restoreCart($order);
 
             $order->registerCancellation('Payment Failed')->save();
             $this->_eventManager->dispatch('order_cancel_after', ['order' => $order ]);
         }
         $this->messageManager->addErrorMessage(__('Payment failed'));
+        return $result->setPath('checkout/cart');
+    }
+
+    /**
+     * Send the shopper of a cancelled order back to the cart
+     *
+     * The cart is only given back when the payment definitely failed. Otherwise (e.g. the amount did not match) the
+     * money may still be authorized, and the shopper must not be invited to pay a second time.
+     *
+     * @param \Magento\Framework\Controller\Result\Redirect $result
+     * @param \Magento\Sales\Model\Order $order
+     * @param string $transactionId
+     * @param bool $isPaymentFailed
+     * @return \Magento\Framework\Controller\Result\Redirect
+     */
+    private function redirectCancelledOrder($result, $order, string $transactionId, bool $isPaymentFailed)
+    {
+        $this->logger->error(sprintf(
+            'Order #%s of transaction %s is cancelled, payment failed: %s',
+            $order->getIncrementId(),
+            $transactionId,
+            $isPaymentFailed ? 'yes' : 'unknown'
+        ));
+
+        if (!$isPaymentFailed) {
+            $this->messageManager->addErrorMessage(__(
+                'Your order was cancelled. Please contact us before you pay again.'
+            ));
+            return $result->setPath('checkout/cart');
+        }
+
+        // the link may be opened again later: never replace a cart the visitor has started since
+        if ($this->isOwnDinteroOrder($order) && !$this->checkoutSession->getQuote()->hasItems()) {
+            $this->restoreCart($order);
+        }
+
+        $this->messageManager->addErrorMessage(__('Payment failed'));
+        return $result->setPath('checkout/cart');
+    }
+
+    /**
+     * Give the cart of the order back to the visitor; callers have to check that it is the visitor's own order
+     *
+     * @param \Magento\Sales\Model\Order $order
+     * @return void
+     */
+    private function restoreCart($order): void
+    {
+        $quote = $this->quoteFactory->create()->loadByIdWithoutStore($order->getQuoteId());
+        $quote->setIsActive(true)->setReservedOrderId(null)->save();
+        $this->checkoutSession->replaceQuote($quote);
+    }
+
+    /**
+     * Tell the shopper that the outcome is still open: the callback decides about the payment
+     *
+     * @param \Magento\Framework\Controller\Result\Redirect $result
+     * @param string $transactionId
+     * @param \Exception $e
+     * @return \Magento\Framework\Controller\Result\Redirect
+     */
+    private function redirectPaymentInProgress($result, string $transactionId, \Exception $e)
+    {
+        $this->logger->warning(sprintf(
+            'Transaction %s is left to the Dintero callback: %s',
+            $transactionId,
+            $e->getMessage()
+        ));
+        $this->messageManager->addNoticeMessage(__(
+            'Your payment is still being processed. Please do not pay again: '
+            . 'you will receive an email once your order is confirmed. If you do not receive it, please contact us.'
+        ));
         return $result->setPath('checkout/cart');
     }
 
@@ -222,17 +305,28 @@ class Success extends Action
      */
     private function isOwnPendingDinteroOrder(\Magento\Sales\Model\Order $order): bool
     {
+        return $this->isOwnDinteroOrder($order)
+            && in_array(
+                $order->getState(),
+                [\Magento\Sales\Model\Order::STATE_NEW, \Magento\Sales\Model\Order::STATE_PENDING_PAYMENT],
+                true
+            );
+    }
+
+    /**
+     * Check that the order is the one this visitor's checkout session has placed last, paid with Dintero
+     *
+     * @param \Magento\Sales\Model\Order $order
+     * @return bool
+     */
+    private function isOwnDinteroOrder(\Magento\Sales\Model\Order $order): bool
+    {
         $lastRealOrderId = (string)$this->checkoutSession->getLastRealOrderId();
         $payment = $order->getPayment();
 
         return $lastRealOrderId !== ''
             && hash_equals($lastRealOrderId, (string)$order->getIncrementId())
             && $payment
-            && $payment->getMethod() === \Dintero\Checkout\Model\Dintero::METHOD_CODE
-            && in_array(
-                $order->getState(),
-                [\Magento\Sales\Model\Order::STATE_NEW, \Magento\Sales\Model\Order::STATE_PENDING_PAYMENT],
-                true
-            );
+            && $payment->getMethod() === \Dintero\Checkout\Model\Dintero::METHOD_CODE;
     }
 }

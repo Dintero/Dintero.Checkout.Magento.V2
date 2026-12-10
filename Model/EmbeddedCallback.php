@@ -7,6 +7,7 @@ use Magento\Framework\ObjectManagerInterface;
 use Magento\Framework\App\RequestInterface;
 use Magento\Framework\DataObjectFactory;
 use Magento\Framework\Serialize\SerializerInterface;
+use Magento\Framework\Webapi\Exception as WebapiException;
 use Magento\Quote\Model\QuoteFactory;
 use Magento\Quote\Model\ResourceModel\Quote;
 use Psr\Log\LoggerInterface;
@@ -155,7 +156,12 @@ class EmbeddedCallback implements \Dintero\Checkout\Api\EmbeddedCallbackInterfac
             ));
         } catch (\Exception $e) {
             $this->logger->critical($e);
-            throw $e;
+            // Dintero retries on 5xx only; the REST API would answer a LocalizedException with a final 4xx
+            throw new WebapiException(
+                __('The callback could not be processed, please retry.'),
+                0,
+                WebapiException::HTTP_INTERNAL_ERROR
+            );
         }
     }
 }

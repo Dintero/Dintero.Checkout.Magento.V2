@@ -96,6 +96,81 @@ class SalesReferenceLocator
     }
 
     /**
+     * Whether a payment made for the reference belongs to a cart or an order of another store
+     *
+     * The same reference alone proves nothing, increment ids may repeat across stores. The payment belongs to a cart
+     * that is on its Dintero session, or to a Dintero order still without a transaction that was sent to this session.
+     * Orders paid by an admin's payment link do not store their session and are matched by the reference only.
+     *
+     * @param string $reference
+     * @param string $sessionId session of the transaction as returned by the Dintero API
+     * @param int|string|null $storeId the store to leave out; null means the current store
+     * @return bool
+     */
+    public function isUsedInAnotherStore(string $reference, string $sessionId, $storeId = null): bool
+    {
+        if ($reference === '') {
+            return false;
+        }
+
+        $storeId = $this->resolveStoreId($storeId);
+
+        if ($sessionId !== '') {
+            $connection = $this->quoteResource->getConnection();
+            $select = $connection->select()
+                ->from(['sales' => $this->quoteResource->getMainTable()], [])
+                ->join(
+                    ['payment' => $this->quoteResource->getTable('quote_payment')],
+                    'payment.quote_id = sales.entity_id',
+                    ['additional_information']
+                )
+                ->where('sales.reserved_order_id = ?', $reference)
+                ->where('sales.store_id != ?', $storeId);
+            foreach ($connection->fetchCol($select) as $additionalInformation) {
+                if ($this->extractValue($additionalInformation, 'id') === $sessionId) {
+                    return true;
+                }
+            }
+        }
+
+        $connection = $this->orderResource->getConnection();
+        $select = $connection->select()
+            ->from(['sales' => $this->orderResource->getMainTable()], [])
+            ->join(
+                ['payment' => $this->orderResource->getTable('sales_order_payment')],
+                'payment.parent_id = sales.entity_id',
+                ['additional_information']
+            )
+            ->where('sales.increment_id = ?', $reference)
+            ->where('sales.store_id != ?', $storeId)
+            ->where('payment.method = ?', Dintero::METHOD_CODE)
+            ->where('payment.last_trans_id IS NULL OR payment.last_trans_id = ?', '');
+        foreach ($connection->fetchCol($select) as $additionalInformation) {
+            $orderSessionId = $this->extractValue($additionalInformation, 'session_id');
+            if ($orderSessionId === '' || $orderSessionId === $sessionId) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Read a value from the JSON Magento stores as additional information of a payment
+     *
+     * @param string|null $additionalInformation
+     * @param string $key
+     * @return string empty when there is none
+     */
+    private function extractValue($additionalInformation, string $key): string
+    {
+        $data = json_decode((string)$additionalInformation, true);
+        $value = is_array($data) ? ($data[$key] ?? '') : '';
+
+        return is_scalar($value) ? (string)$value : '';
+    }
+
+    /**
      * The given store, or the store of the current request
      *
      * @param int|string|null $storeId

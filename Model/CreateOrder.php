@@ -26,14 +26,21 @@ use Magento\Framework\Notification\NotifierInterface;
 use Magento\Sales\Model\OrderFactory;
 use Psr\Log\LoggerInterface;
 use Magento\Framework\App\CacheInterface;
+use Dintero\Checkout\Exception\PaymentInProgressException;
 use Dintero\Checkout\Exception\PaymentReleasedException;
 
 class CreateOrder
 {
     /**
-     * Seconds to wait for a concurrent request creating the same order
+     * Prefix of the lock, followed by the merchant reference, that serializes everything that creates an order
+     * from a Dintero transaction or applies one to an order (see Dintero::processOrderTransaction)
      */
-    private const LOCK_TIMEOUT = 15;
+    public const LOCK_PREFIX = 'dintero_create_order_';
+
+    /**
+     * Seconds to wait for a concurrent request working on the same order
+     */
+    public const LOCK_TIMEOUT = 15;
 
     /**
      * Seconds during which a payment without order is not reported to the admin again
@@ -283,7 +290,21 @@ class CreateOrder
         if (!$quote->getId()
             || (string)$quote->getReservedOrderId() !== (string)$transactionData['merchant_reference']
         ) {
-            throw new LocalizedException(__(
+            /** @var \Dintero\Checkout\Model\Transaction $dinteroTransaction */
+            $dinteroTransaction = $this->dinteroTransactionFactory->create()->setData($transactionData);
+            if ($dinteroTransaction->isCancelled() || $dinteroTransaction->isFailed()) {
+                throw new \Dintero\Checkout\Exception\PaymentException((string)__(
+                    'Transaction %1 does not belong to the current quote and has status %2.',
+                    $transactionId,
+                    $dinteroTransaction->getStatus()
+                ));
+            }
+
+            /*
+             * This browser just does not hold the cart (lost session, return in another browser). That says nothing
+             * about the payment, so it is never released here: the callback creates the order or releases it.
+             */
+            throw new PaymentInProgressException(__(
                 'Transaction %1 does not belong to the current quote.',
                 $transactionId
             ));
@@ -314,7 +335,71 @@ class CreateOrder
         // an increment id is unique per store only: the cart is looked up in the store the callback came for
         $quote = $this->loadQuoteByReservedOrderId((string)$transactionData['merchant_reference'], $storeId);
 
-        return $this->createForTransaction($quote, $transactionId, $transactionData, $storeId);
+        try {
+            return $this->createForTransaction($quote, $transactionId, $transactionData, $storeId);
+        } catch (\Dintero\Checkout\Exception\PaymentException
+            | \Dintero\Checkout\Exception\PaymentCancelException
+            | PaymentInProgressException $e
+        ) {
+            // the payment is decided, or another request is deciding it
+            throw $e;
+        } catch (\Exception $e) {
+            $this->alertOrderCreationFailed($transactionData, $e);
+            throw $e;
+        }
+    }
+
+    /**
+     * Tell the admin that a paid transaction, confirmed by Dintero, could not be turned into an order
+     *
+     * @param array $transactionData
+     * @param \Exception $exception
+     * @return void
+     */
+    private function alertOrderCreationFailed(array $transactionData, \Exception $exception): void
+    {
+        $paidStatuses = [
+            Client::STATUS_AUTHORIZED,
+            Client::STATUS_CAPTURED,
+            Client::STATUS_PARTIALLY_CAPTURED,
+            Client::STATUS_ON_HOLD,
+        ];
+        if (!in_array($transactionData['status'] ?? null, $paidStatuses, true)) {
+            return;
+        }
+
+        $transactionId = (string)$transactionData['id'];
+        $this->alertOnce(
+            'dintero_order_failed_' . sha1($transactionId),
+            (string)__('Dintero payment %1 could not be turned into an order', $transactionId),
+            (string)__(
+                'Creating the order for Dintero transaction %1 (reference %2, status %3) failed: %4 '
+                . 'Dintero retries automatically. If the problem persists, check that no order exists for this '
+                . 'transaction before you void or refund it in the Dintero backoffice.',
+                $transactionId,
+                (string)$transactionData['merchant_reference'],
+                (string)$transactionData['status'],
+                $exception->getMessage()
+            )
+        );
+    }
+
+    /**
+     * Notify the admin once per key: callbacks are retried
+     *
+     * @param string $key
+     * @param string $title
+     * @param string $description
+     * @return void
+     */
+    private function alertOnce(string $key, string $title, string $description): void
+    {
+        if ($this->cache->load($key)) {
+            return;
+        }
+
+        $this->notifier->addMajor($title, $description);
+        $this->cache->save('1', $key, [], self::ALERT_TTL);
     }
 
     /**
@@ -361,9 +446,11 @@ class CreateOrder
          * The success return and the Dintero callback can arrive at the same time for the same payment.
          * Serialize them per reference so exactly one order is created and the other request gets that order.
          */
-        $lockName = 'dintero_create_order_' . $merchantReference;
+        $lockName = self::LOCK_PREFIX . $merchantReference;
         if (!$this->lockManager->lock($lockName, self::LOCK_TIMEOUT)) {
-            throw new LocalizedException(__('Order %1 is being created, please try again.', $merchantReference));
+            throw new PaymentInProgressException(
+                __('Order %1 is being created, please try again.', $merchantReference)
+            );
         }
 
         try {
@@ -373,7 +460,7 @@ class CreateOrder
                     ? $existingOrder->getPayment()->getLastTransId()
                     : '');
 
-                if ($existingTransId === (string)$transactionData['id']) {
+                if (Dintero::getBaseTransactionId($existingTransId) === (string)$transactionData['id']) {
                     return $this->orderRepository->get($existingOrder->getId());
                 }
 
@@ -541,7 +628,8 @@ class CreateOrder
         $paymentMethodInstance = $this->paymentMethodFactory->create();
 
         if ($dinteroTransaction->getStatus() == Client::STATUS_ON_HOLD) {
-            $paymentMethodInstance->processOrderTransaction(
+            // createForTransaction() already holds the lock of this order
+            $paymentMethodInstance->processLockedOrderTransaction(
                 $this->orderFactory->create()->load($order->getId()),
                 $transactionId
             );
@@ -629,13 +717,17 @@ class CreateOrder
      * Voids an uncaptured authorization at Dintero, and asks an admin to refund anything that was
      * already captured (refunds are never automatic).
      *
-     * Always ends with PaymentReleasedException, which every caller treats as handled (no callback retry).
+     * A payment of another store's cart or order is refused instead: the callback URL names the store and can be
+     * called by anyone, so a call for the wrong store must not void a valid payment.
+     *
+     * Otherwise always ends with PaymentReleasedException, which every caller treats as handled (no callback retry).
      *
      * @param \Magento\Framework\DataObject $dinteroTransaction
      * @param int|string|null $storeId
      * @param string $reason why no order is created
      * @return void
      * @throws PaymentReleasedException
+     * @throws PaymentInProgressException when the payment belongs to another store
      */
     private function releaseUnmatchedPayment(
         \Magento\Framework\DataObject $dinteroTransaction,
@@ -643,13 +735,30 @@ class CreateOrder
         string $reason
     ): void {
         $transactionId = (string)$dinteroTransaction->getId();
+        $merchantReference = (string)$dinteroTransaction->getData('merchant_reference');
+        if ($this->salesReferenceLocator->isUsedInAnotherStore(
+            $merchantReference,
+            (string)$dinteroTransaction->getData('session_id'),
+            $storeId
+        )) {
+            $this->logger->warning(sprintf(
+                'Dintero transaction %s (reference %s) belongs to another store and was not released: %s.',
+                $transactionId,
+                $merchantReference,
+                $reason
+            ));
+            throw new PaymentInProgressException(
+                __('Transaction %1 belongs to a cart or order of another store.', $transactionId)
+            );
+        }
+
         $status = (string)$dinteroTransaction->getStatus();
         $email = (string)($dinteroTransaction->getData('billing_address/email')
             ?: $dinteroTransaction->getData('shipping_address/email'));
         $details = sprintf(
             'Dintero transaction %s (reference %s, status %s, amount %s %s, customer %s) has no order: %s.',
             $transactionId,
-            (string)$dinteroTransaction->getData('merchant_reference'),
+            $merchantReference,
             $status,
             is_scalar($dinteroTransaction->getData('amount')) ? $dinteroTransaction->getData('amount') : 'n/a',
             (string)$dinteroTransaction->getData('currency'),
@@ -674,15 +783,11 @@ class CreateOrder
         // CAPTURED, PARTIALLY_CAPTURED and ON_HOLD (risk review) are never released automatically
         if (!$voided) {
             $this->logger->critical($details . ' Manual action needed.');
-            // callbacks are retried: alert the admin only once per transaction
-            $alertKey = 'dintero_orphan_' . sha1($transactionId);
-            if (!$this->cache->load($alertKey)) {
-                $this->notifier->addMajor(
-                    (string)__('Dintero payment %1 has no order', $transactionId),
-                    $details . ' Void or refund it in the Dintero backoffice and contact the customer.'
-                );
-                $this->cache->save('1', $alertKey, [], self::ALERT_TTL);
-            }
+            $this->alertOnce(
+                'dintero_orphan_' . sha1($transactionId),
+                (string)__('Dintero payment %1 has no order', $transactionId),
+                $details . ' Void or refund it in the Dintero backoffice and contact the customer.'
+            );
         }
 
         throw new PaymentReleasedException((string)__(
@@ -763,6 +868,7 @@ class CreateOrder
         $select = $connection->select()
             ->from($this->quoteResource->getTable('sales_order_payment'), ['entity_id'])
             ->where('last_trans_id = ?', $transactionId)
+            ->orWhere('last_trans_id LIKE ?', addcslashes($transactionId, '\\%_') . '-%')
             ->orWhere('cc_trans_id = ?', $transactionId)
             ->limit(1);
 

@@ -2,6 +2,7 @@
 
 namespace Dintero\Checkout\Model;
 
+use Dintero\Checkout\Exception\PaymentInProgressException;
 use Dintero\Checkout\Helper\Config;
 use Dintero\Checkout\Model\Api\Client;
 use Dintero\Checkout\Model\Gateway\ResponseFactory;
@@ -14,6 +15,7 @@ use Magento\Framework\App\ObjectManager;
 use Magento\Framework\Data\Collection\AbstractDb;
 use Magento\Framework\DB\TransactionFactory;
 use Magento\Framework\Exception\LocalizedException;
+use Magento\Framework\Lock\LockManagerInterface;
 use Magento\Framework\Model\Context;
 use Magento\Framework\Model\ResourceModel\AbstractResource;
 use Magento\Framework\Registry;
@@ -210,6 +212,11 @@ class Dintero extends AbstractMethod
     private $salesReferenceLocator;
 
     /**
+     * @var LockManagerInterface
+     */
+    private $lockManager;
+
+    /**
      * @var string
      */
     protected $_infoBlockType = \Dintero\Checkout\Block\Info::class;
@@ -232,6 +239,7 @@ class Dintero extends AbstractMethod
         Client::STATUS_DECLINED,
         Client::STATUS_UNKNOWN,
         Client::STATUS_AUTHORIZATION_VOIDED,
+        Client::STATUS_CANCELLED,
     ];
 
     /**
@@ -258,6 +266,7 @@ class Dintero extends AbstractMethod
      * @param array $data
      * @param DirectoryHelper|null $directory
      * @param SalesReferenceLocator|null $salesReferenceLocator
+     * @param LockManagerInterface|null $lockManager
      */
     public function __construct(
         Context                    $context,
@@ -280,7 +289,8 @@ class Dintero extends AbstractMethod
         ?AbstractDb                $resourceCollection = null,
         ?array                     $data = [],
         ?DirectoryHelper           $directory = null,
-        ?SalesReferenceLocator     $salesReferenceLocator = null
+        ?SalesReferenceLocator     $salesReferenceLocator = null,
+        ?LockManagerInterface      $lockManager = null
     ) {
         parent::__construct(
             $context,
@@ -308,6 +318,7 @@ class Dintero extends AbstractMethod
         $this->dbTransactionFactory = $dbTransactionFactory;
         $this->salesReferenceLocator = $salesReferenceLocator
             ?? ObjectManager::getInstance()->get(SalesReferenceLocator::class);
+        $this->lockManager = $lockManager ?? ObjectManager::getInstance()->get(LockManagerInterface::class);
     }
 
     /**
@@ -318,6 +329,16 @@ class Dintero extends AbstractMethod
     public function getResponse()
     {
         return $this->response;
+    }
+
+    /**
+     * Whether the last fetched transaction definitely ended without money being authorized or captured
+     *
+     * @return bool
+     */
+    public function isTransactionFailed(): bool
+    {
+        return in_array($this->getResponse()->getData('status'), $this->failedTransactionStatuses, true);
     }
 
     /**
@@ -369,14 +390,70 @@ class Dintero extends AbstractMethod
     /**
      * Process the transaction for the order
      *
+     * The success return and the callback can arrive at the same time, also while CreateOrder is still saving the
+     * payment of a new order. They are serialized with the lock CreateOrder uses, and the given order is reloaded
+     * once the lock is held, so that the second request sees the payment registered by the first one.
+     *
      * @param \Magento\Sales\Model\Order $order
      * @param string $transactionId
      * @param string|null $sessionId
+     * @return void
+     * @throws PaymentInProgressException when another request does not finish with the order in time
      * @throws LocalizedException
      * @throws \Magento\Payment\Gateway\Http\ClientException
      * @throws \Magento\Payment\Gateway\Http\ConverterException
      */
     public function processOrderTransaction($order, $transactionId, $sessionId = null)
+    {
+        // validated before locking: a request with a foreign transaction must not block the order
+        $this->fetchOrderTransaction($order, $transactionId);
+
+        $lockName = CreateOrder::LOCK_PREFIX . $order->getIncrementId();
+        if (!$this->lockManager->lock($lockName, CreateOrder::LOCK_TIMEOUT)) {
+            throw new PaymentInProgressException(
+                __('The payment of order #%1 is being processed, please try again.', $order->getIncrementId())
+            );
+        }
+
+        try {
+            $this->orderResource->load($order, $order->getId());
+            $this->applyOrderTransaction($order, $transactionId, $sessionId);
+        } finally {
+            $this->lockManager->unlock($lockName);
+        }
+    }
+
+    /**
+     * Process the transaction for the order when the caller already holds the lock of the order
+     *
+     * Not every lock backend lets a request take the same lock twice. All other callers have to use
+     * processOrderTransaction().
+     *
+     * @param \Magento\Sales\Model\Order $order
+     * @param string $transactionId
+     * @param string|null $sessionId
+     * @return void
+     * @throws LocalizedException
+     * @throws \Magento\Payment\Gateway\Http\ClientException
+     * @throws \Magento\Payment\Gateway\Http\ConverterException
+     */
+    public function processLockedOrderTransaction($order, $transactionId, $sessionId = null)
+    {
+        $this->fetchOrderTransaction($order, $transactionId);
+        $this->applyOrderTransaction($order, $transactionId, $sessionId);
+    }
+
+    /**
+     * Load the transaction from Dintero into the response and check that it was made for the order
+     *
+     * @param \Magento\Sales\Model\Order $order
+     * @param string $transactionId
+     * @return void
+     * @throws LocalizedException
+     * @throws \Magento\Payment\Gateway\Http\ClientException
+     * @throws \Magento\Payment\Gateway\Http\ConverterException
+     */
+    private function fetchOrderTransaction($order, $transactionId): void
     {
         $payment = $order->getPayment();
         if (!$payment || $payment->getMethod() != $this->getCode()) {
@@ -394,10 +471,26 @@ class Dintero extends AbstractMethod
                 __('Transaction %1 does not belong to order #%2.', $transactionId, $order->getIncrementId())
             );
         }
+    }
+
+    /**
+     * Apply the fetched transaction to the order (runs under the lock of the order)
+     *
+     * @param \Magento\Sales\Model\Order $order
+     * @param string $transactionId
+     * @param string|null $sessionId
+     * @return void
+     * @throws LocalizedException
+     * @throws \Magento\Payment\Gateway\Http\ClientException
+     * @throws \Magento\Payment\Gateway\Http\ConverterException
+     */
+    private function applyOrderTransaction($order, $transactionId, $sessionId = null): void
+    {
+        $payment = $order->getPayment();
 
         // if payment has transaction that means that it was already processed
         if ($payment->getLastTransId()) {
-            if ((string)$this->getResponse()->getId() !== $this->getBaseTransactionId($payment->getLastTransId())) {
+            if ((string)$this->getResponse()->getId() !== self::getBaseTransactionId($payment->getLastTransId())) {
                 throw new LocalizedException(
                     __('Transaction %1 is not the transaction of order #%2.', $transactionId, $order->getIncrementId())
                 );
@@ -515,7 +608,7 @@ class Dintero extends AbstractMethod
      * @param string $storedTransactionId
      * @return string
      */
-    private function getBaseTransactionId($storedTransactionId): string
+    public static function getBaseTransactionId($storedTransactionId): string
     {
         $storedTransactionId = (string)$storedTransactionId;
         $endPosition = strpos($storedTransactionId, '-');
@@ -531,10 +624,7 @@ class Dintero extends AbstractMethod
     {
         // Decline order for failed transaction
 
-        if (
-            in_array($this->response->getData('status'), $this->failedTransactionStatuses)
-            && $payment->getOrder()->canCancel()
-        ) {
+        if ($this->isTransactionFailed() && $payment->getOrder()->canCancel()) {
             $this->declineOrder(
                 $payment->getOrder(),
                 __(
@@ -605,7 +695,7 @@ class Dintero extends AbstractMethod
             throw new \Exception(__('Invalid transaction or merchant reference'));
         }
 
-        if (in_array($this->getResponse()->getStatus(), $this->failedTransactionStatuses)) {
+        if ($this->isTransactionFailed()) {
             throw new \Exception(__(
                 'Transaction %1 failed with status %2 ',
                 $this->getResponse()->getId(),
