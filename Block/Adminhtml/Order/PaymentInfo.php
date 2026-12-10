@@ -126,7 +126,7 @@ class PaymentInfo extends Template
         return sprintf(
             'https://backoffice.dintero.com/%s/payments/transactions/%s',
             rawurlencode((string)$this->config->getFullAccountId($this->getOrder()->getStoreId())),
-            rawurlencode((string)$this->normalizeTransactionId($this->getPaymentInfo()->getLastTransId())),
+            rawurlencode((string)$this->normalizeTransactionId($this->getPaymentInfo()->getLastTransId()))
         );
     }
 }
