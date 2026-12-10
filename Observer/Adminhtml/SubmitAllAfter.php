@@ -69,7 +69,10 @@ class SubmitAllAfter implements ObserverInterface
         if (empty($response['url'])) {
             throw new LocalizedException(__('Could not generate payment link.'));
         }
-        $order->getPayment()->setAdditionalInformation('payment_link', $response['url'])->save();
+        $order->getPayment()
+            ->setAdditionalInformation('payment_link', $response['url'])
+            ->setAdditionalInformation('session_id', $response['id'] ?? null)
+            ->save();
         $this->emailHelper->sendPaymentLink($order, $response['url']);
     }
 }

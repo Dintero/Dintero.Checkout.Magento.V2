@@ -16,6 +16,9 @@
 - orders created from an inactive (merged) cart are put on hold for admin review;
 - verified that a transaction belongs to the order before processing it;
 - an order that already has a payment transaction is only updated by that same Dintero transaction; another transaction with the same merchant reference (e.g. a retried session) can no longer capture or decline it;
+- an order without a payment transaction only accepts a payment made in a Dintero session stored on that order (standard, express or embedded); a callback for another store's order with the same number can no longer pay or cancel it;
+- the session of a payment is taken from the Dintero API instead of the callback URL, so a wrong `session_id` in the URL can no longer cancel an order;
+- orders created in the admin also store the Dintero session of their payment link;
 - success page: validated the transaction id format and show an error instead of failing when the transaction cannot be processed;
 - success page: only the shopper's own pending Dintero order is cancelled;
 - success page: an order that was cancelled because its payment was refused no longer ends on the success page; the shopper gets the cart back when the payment failed, and is asked to contact the shop when the money may still be authorized;

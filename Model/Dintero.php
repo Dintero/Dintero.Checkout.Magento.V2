@@ -500,9 +500,12 @@ class Dintero extends AbstractMethod
             return;
         }
 
+        $this->assertOrderSession($order);
+
+        // the given id can come from a URL and is only used when Dintero does not name the session
         $this->getPaymentSession()->setData(
             $this->client->getSessionInfo(
-                $sessionId ?? $this->getResponse()->getSessionId(),
+                $this->getResponse()->getSessionId() ?: $sessionId,
                 $order->getStoreId()
             )
         );
@@ -515,6 +518,46 @@ class Dintero extends AbstractMethod
         if ($order->getId()) {
             $this->processOrder($order);
         }
+    }
+
+    /**
+     * Check that the fetched transaction was paid in a Dintero session of the order
+     *
+     * The merchant reference alone does not bind the transaction to the order: increment ids may repeat across
+     * stores that share a Dintero account. An order can have two sessions: "session_id" of the standard checkout,
+     * and "id" copied from a cart that was on the express or embedded checkout before. An order without a stored
+     * session (e.g. an older payment link) has nothing to compare and is accepted.
+     *
+     * @param \Magento\Sales\Model\Order $order
+     * @return void
+     * @throws PaymentInProgressException when the transaction may still hold money
+     * @throws LocalizedException when the transaction failed
+     */
+    private function assertOrderSession($order): void
+    {
+        $payment = $order->getPayment();
+        $orderSessionIds = array_filter([
+            (string)$payment->getAdditionalInformation('session_id'),
+            (string)$payment->getAdditionalInformation('id'),
+        ]);
+
+        if (!$orderSessionIds
+            || in_array((string)$this->getResponse()->getSessionId(), $orderSessionIds, true)
+        ) {
+            return;
+        }
+
+        $message = __(
+            'Transaction %1 was not paid in a Dintero session of order #%2.',
+            $this->getResponse()->getId(),
+            $order->getIncrementId()
+        );
+
+        if ($this->isTransactionFailed()) {
+            throw new LocalizedException($message);
+        }
+
+        throw new PaymentInProgressException($message);
     }
 
     /**

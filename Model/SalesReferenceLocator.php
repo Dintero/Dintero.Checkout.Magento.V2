@@ -100,7 +100,7 @@ class SalesReferenceLocator
      *
      * The same reference alone proves nothing, increment ids may repeat across stores. The payment belongs to a cart
      * that is on its Dintero session, or to a Dintero order still without a transaction that was sent to this session.
-     * Orders paid by an admin's payment link do not store their session and are matched by the reference only.
+     * Orders without a stored session (e.g. older admin payment links) are matched by the reference only.
      *
      * @param string $reference
      * @param string $sessionId session of the transaction as returned by the Dintero API
