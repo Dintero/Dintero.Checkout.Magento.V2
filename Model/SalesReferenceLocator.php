@@ -96,6 +96,42 @@ class SalesReferenceLocator
     }
 
     /**
+     * Id of the order with the increment id in the current store, or else in the only store that has it
+     *
+     * For requests whose URL does not name the store of the order, e.g. payment links sent before it did. An order
+     * of another store is only returned when there is nothing to choose from: no other order has the increment id,
+     * and no cart of the current store has reserved it.
+     *
+     * @param string $incrementId
+     * @return int|null
+     */
+    public function findOrderId(string $incrementId): ?int
+    {
+        if ($incrementId === '') {
+            return null;
+        }
+
+        $orderId = $this->getOrderId($incrementId);
+        if ($orderId || $this->getQuoteId($incrementId)) {
+            return $orderId;
+        }
+
+        $connection = $this->orderResource->getConnection();
+        $select = $connection->select()
+            ->from(['sales' => $this->orderResource->getMainTable()], ['entity_id'])
+            ->join(
+                ['payment' => $this->orderResource->getTable('sales_order_payment')],
+                'payment.parent_id = sales.entity_id',
+                ['method']
+            )
+            ->where('sales.increment_id = ?', $incrementId)
+            ->limit(2);
+        $orders = $connection->fetchPairs($select);
+
+        return count($orders) === 1 && current($orders) === Dintero::METHOD_CODE ? (int)key($orders) : null;
+    }
+
+    /**
      * Whether a payment made for the reference belongs to a cart or an order of another store
      *
      * The same reference alone proves nothing, increment ids may repeat across stores. The payment belongs to a cart

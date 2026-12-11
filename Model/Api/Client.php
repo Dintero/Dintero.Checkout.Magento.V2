@@ -643,7 +643,7 @@ class Client
                 $salesObject->getSessionExpiresAt() ?: strtotime('+4hour')
             ),
             'url' => [
-                'return_url' => $this->configHelper->getReturnUrl(),
+                'return_url' => $this->configHelper->getReturnUrl($salesObject->getStore()->getCode()),
                 'callback_url' => $this->getCallbackUrl($salesObject->getStore()->getCode()),
             ],
             'order' => [

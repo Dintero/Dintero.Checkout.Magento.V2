@@ -66,12 +66,13 @@ class SubmitAllAfter implements ObserverInterface
         $client = $this->clientFactory->create();
         $response = $client->initCheckout($order);
 
-        if (empty($response['url'])) {
+        // without the session id the payment could not be bound to the order (see Dintero::assertOrderSession)
+        if (empty($response['url']) || empty($response['id'])) {
             throw new LocalizedException(__('Could not generate payment link.'));
         }
         $order->getPayment()
             ->setAdditionalInformation('payment_link', $response['url'])
-            ->setAdditionalInformation('session_id', $response['id'] ?? null)
+            ->setAdditionalInformation('session_id', $response['id'])
             ->save();
         $this->emailHelper->sendPaymentLink($order, $response['url']);
     }

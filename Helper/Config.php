@@ -279,24 +279,44 @@ class Config extends AbstractHelper
     /**
      * Retrieving callback url
      *
-     * The URL names the store (___store when the store code is not part of URLs), so that the server-to-server
-     * callback is handled in the store of the order: increment ids are unique per store only.
+     * The server-to-server callback has to be handled in the store of the order: increment ids are unique per store
+     * only.
      *
      * @param string|null $storeCode store of the order; null means the current store
      * @return string
      */
     public function getCallbackUrl($storeCode = null)
     {
-        return $this->_getUrl('dintero/payment/response', [
-            '_scope' => $storeCode,
-            '_scope_to_url' => true,
-            '_query' => [
-                'method' => 'POST',
-                'delay_callback' => self::DEFAULT_CALLBACK_DELAY,
-                'report_error' => 'true',
-                'includes' => 'session',
-            ]
+        return $this->getStoreUrl('dintero/payment/response', $storeCode, [
+            'method' => 'POST',
+            'delay_callback' => self::DEFAULT_CALLBACK_DELAY,
+            'report_error' => 'true',
+            'includes' => 'session',
         ]);
+    }
+
+    /**
+     * URL that is handled in the given store, whichever store is the current one
+     *
+     * The store is named by ___store when its code is not part of URLs. "_scope_to_url" cannot be used for that: it
+     * adds the current store, which is "admin" for an order created in the admin.
+     *
+     * @param string $route
+     * @param string|null $storeCode null means the current store
+     * @param array $query
+     * @return string
+     */
+    private function getStoreUrl(string $route, $storeCode = null, array $query = [])
+    {
+        $storeCode = $this->storeManager->getStore($storeCode)->getCode();
+
+        if (!$this->storeManager->hasSingleStore()
+            && !$this->scopeConfig->isSetFlag(Store::XML_PATH_STORE_IN_URL, ScopeInterface::SCOPE_STORE, $storeCode)
+        ) {
+            $query[StoreManagerInterface::PARAM_NAME] = $storeCode;
+        }
+
+        return $this->_getUrl($route, ['_scope' => $storeCode, '_query' => $query]);
     }
 
     /**
@@ -315,11 +335,12 @@ class Config extends AbstractHelper
     /**
      * Retrieving return url
      *
+     * @param string|null $storeCode store of the order; null means the current store
      * @return string
      */
-    public function getReturnUrl()
+    public function getReturnUrl($storeCode = null)
     {
-        return $this->_getUrl('dintero/payment/success');
+        return $this->getStoreUrl('dintero/payment/success', $storeCode);
     }
 
     /**

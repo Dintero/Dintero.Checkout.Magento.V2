@@ -106,11 +106,11 @@ class Success extends Action
     {
         $result = $this->resultRedirectFactory->create();
 
-        // an increment id is unique per store only: look the order up in the shopper's store
+        // an increment id is unique per store only: the shopper's store goes first, another one has to be unambiguous
         $merchantReference = $this->getRequest()->getParam('merchant_reference');
         /** @var \Magento\Sales\Model\Order $order */
         $order = $this->orderFactory->create();
-        $orderId = is_string($merchantReference) ? $this->salesReferenceLocator->getOrderId($merchantReference) : null;
+        $orderId = is_string($merchantReference) ? $this->salesReferenceLocator->findOrderId($merchantReference) : null;
         if ($orderId) {
             $order->load($orderId);
         }
@@ -120,7 +120,7 @@ class Success extends Action
             && (!is_string($transactionId) || !preg_match('/^[A-Za-z0-9._-]+$/', $transactionId))
         ) {
             $this->messageManager->addErrorMessage(__('Payment failed'));
-            return $result->setPath('checkout/cart');
+            return $this->redirectInStore($result, 'checkout/cart');
         }
 
         $isPaymentFailed = false;
@@ -142,7 +142,7 @@ class Success extends Action
                     $e->getMessage()
                 ));
                 $this->messageManager->addErrorMessage(__('Payment failed'));
-                return $result->setPath('checkout/cart');
+                return $this->redirectInStore($result, 'checkout/cart');
             }
         }
 
@@ -163,7 +163,7 @@ class Success extends Action
                     'We received your payment but could not complete your order because your cart has changed. '
                     . 'The payment has been released or will be refunded, and our team will contact you if needed.'
                 ));
-                return $result->setPath('checkout/cart');
+                return $this->redirectInStore($result, 'checkout/cart');
             } catch (\Dintero\Checkout\Exception\PaymentException $e) {
                 $this->logger->error(sprintf(
                     'Could not create order from transaction %s. Error: %s',
@@ -171,7 +171,7 @@ class Success extends Action
                     $e->getMessage()
                 ));
                 $this->messageManager->addErrorMessage(__('Payment failed'));
-                return $result->setPath('checkout/cart');
+                return $this->redirectInStore($result, 'checkout/cart');
             } catch (\Exception $e) {
                 $this->logger->critical(sprintf(
                     'Could not create order from transaction %s. Error: %s',
@@ -179,7 +179,7 @@ class Success extends Action
                     $e->getMessage()
                 ));
                 $this->messageManager->addErrorMessage(__('Something went wrong. Could not place order.'));
-                return $result->setPath('checkout/cart');
+                return $this->redirectInStore($result, 'checkout/cart');
             }
         }
 
@@ -194,7 +194,7 @@ class Success extends Action
                 ->setLastOrderId($order->getId())
                 ->setLastRealOrderId($order->getIncrementId())
                 ->setLastOrderStatus($order->getStatus());
-            return $result->setPath('checkout/onepage/success');
+            return $this->redirectInStore($result, 'checkout/onepage/success');
         }
 
         /** @var \Magento\Sales\Model\Order\Payment $payment */
@@ -206,7 +206,7 @@ class Success extends Action
         ) {
 
             if ($sessionId = $order->getPayment()->getAdditionalInformation('session_id')) {
-                $this->client->cancelSession($sessionId);
+                $this->client->cancelSession($sessionId, $order->getStoreId());
             }
 
             $order->getPayment()
@@ -219,7 +219,22 @@ class Success extends Action
             $this->_eventManager->dispatch('order_cancel_after', ['order' => $order ]);
         }
         $this->messageManager->addErrorMessage(__('Payment failed'));
-        return $result->setPath('checkout/cart');
+        return $this->redirectInStore($result, 'checkout/cart');
+    }
+
+    /**
+     * Redirect to a page of the current store
+     *
+     * The return URL can name a store the visitor has no store cookie for, e.g. when a payment link was opened in a
+     * new browser. Without the store in the URL the next page would be shown in the default store.
+     *
+     * @param \Magento\Framework\Controller\Result\Redirect $result
+     * @param string $path
+     * @return \Magento\Framework\Controller\Result\Redirect
+     */
+    private function redirectInStore($result, string $path)
+    {
+        return $result->setPath($path, ['_scope_to_url' => true]);
     }
 
     /**
@@ -247,7 +262,7 @@ class Success extends Action
             $this->messageManager->addErrorMessage(__(
                 'Your order was cancelled. Please contact us before you pay again.'
             ));
-            return $result->setPath('checkout/cart');
+            return $this->redirectInStore($result, 'checkout/cart');
         }
 
         // the link may be opened again later: never replace a cart the visitor has started since
@@ -256,7 +271,7 @@ class Success extends Action
         }
 
         $this->messageManager->addErrorMessage(__('Payment failed'));
-        return $result->setPath('checkout/cart');
+        return $this->redirectInStore($result, 'checkout/cart');
     }
 
     /**
@@ -291,7 +306,7 @@ class Success extends Action
             'Your payment is still being processed. Please do not pay again: '
             . 'you will receive an email once your order is confirmed. If you do not receive it, please contact us.'
         ));
-        return $result->setPath('checkout/cart');
+        return $this->redirectInStore($result, 'checkout/cart');
     }
 
     /**
@@ -316,6 +331,8 @@ class Success extends Action
     /**
      * Check that the order is the one this visitor's checkout session has placed last, paid with Dintero
      *
+     * The increment id alone is not enough: an order of another visitor can have the same one in another store.
+     *
      * @param \Magento\Sales\Model\Order $order
      * @return bool
      */
@@ -324,7 +341,9 @@ class Success extends Action
         $lastRealOrderId = (string)$this->checkoutSession->getLastRealOrderId();
         $payment = $order->getPayment();
 
-        return $lastRealOrderId !== ''
+        return $order->getId()
+            && (int)$this->checkoutSession->getLastOrderId() === (int)$order->getId()
+            && $lastRealOrderId !== ''
             && hash_equals($lastRealOrderId, (string)$order->getIncrementId())
             && $payment
             && $payment->getMethod() === \Dintero\Checkout\Model\Dintero::METHOD_CODE;

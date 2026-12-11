@@ -363,9 +363,10 @@ class Dintero extends AbstractMethod
     }
 
     /**
-     * Process the transaction for the order with this increment id in the current store
+     * Process the transaction for the order with this increment id
      *
-     * An increment id is unique per store only, so the order is looked up in the store of the request.
+     * An increment id is unique per store only, so the order is looked up in the store of the request. An order of
+     * another store is only used when no other order has the increment id (see SalesReferenceLocator::findOrderId).
      * Callers that already have the order use processOrderTransaction().
      *
      * @param string $merchantOrderId
@@ -379,7 +380,7 @@ class Dintero extends AbstractMethod
     {
         /** @var \Magento\Sales\Model\Order $order */
         $order = $this->orderFactory->create();
-        $orderId = $this->salesReferenceLocator->getOrderId((string)$merchantOrderId);
+        $orderId = $this->salesReferenceLocator->findOrderId((string)$merchantOrderId);
         if ($orderId) {
             $this->orderResource->load($order, $orderId);
         }
@@ -525,8 +526,9 @@ class Dintero extends AbstractMethod
      *
      * The merchant reference alone does not bind the transaction to the order: increment ids may repeat across
      * stores that share a Dintero account. An order can have two sessions: "session_id" of the standard checkout,
-     * and "id" copied from a cart that was on the express or embedded checkout before. An order without a stored
-     * session (e.g. an older payment link) has nothing to compare and is accepted.
+     * and "id" copied from a cart that was on the express or embedded checkout before. Older payment link orders only
+     * have the link, which ends with the session id. An order without any of these has nothing to compare and is
+     * accepted.
      *
      * @param \Magento\Sales\Model\Order $order
      * @return void
@@ -540,6 +542,11 @@ class Dintero extends AbstractMethod
             (string)$payment->getAdditionalInformation('session_id'),
             (string)$payment->getAdditionalInformation('id'),
         ]);
+
+        $paymentLink = (string)$payment->getAdditionalInformation('payment_link');
+        if (!$orderSessionIds && preg_match('~/([A-Z]\d+\.[A-Za-z0-9]+)/?(?:\?|$)~', $paymentLink, $matches)) {
+            $orderSessionIds = [$matches[1]];
+        }
 
         if (!$orderSessionIds
             || in_array((string)$this->getResponse()->getSessionId(), $orderSessionIds, true)
@@ -598,7 +605,9 @@ class Dintero extends AbstractMethod
 
         $dbTransaction = $this->dbTransactionFactory->create();
 
-        if ($this->getResponse()->getStatus() === Client::STATUS_AUTHORIZED && $this->config->canCreateInvoice()) {
+        if ($this->getResponse()->getStatus() === Client::STATUS_AUTHORIZED
+            && $this->config->canCreateInvoice($order->getStoreId())
+        ) {
             $invoice = $order->prepareInvoice()
                 ->setOrder($order)
                 ->setTransactionId($this->getResponse()->getId())
@@ -684,7 +693,10 @@ class Dintero extends AbstractMethod
             return;
         }
 
-        if ($this->getResponse()->getData('status') === Client::STATUS_CAPTURED) {
+        // an order created from a captured payment has no authorization and is paid already: do not count it twice
+        $isPaid = !$transaction && $payment->getOrder()->getBaseTotalDue() <= 0;
+
+        if ($this->getResponse()->getData('status') === Client::STATUS_CAPTURED && !$isPaid) {
             $payment->registerCaptureNotification($this->getResponse()->getData('amount') / 100, true);
             $payment->getOrder()->save();
         }
