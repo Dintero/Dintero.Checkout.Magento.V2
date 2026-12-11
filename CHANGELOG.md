@@ -1,5 +1,38 @@
 # Changelog
 
+1.8.33
+- callbacks now resolve the quote from the transaction's merchant_reference as returned by the Dintero API instead of trusting request data;
+- a transaction is only turned into an order while the cart is still on the Dintero session it was paid in (both ids taken server side); a payment from a superseded session is released instead; the request-supplied session id check in the embedded/express callbacks was removed;
+- a cancelled payment clears the cart's Dintero session on every path (success return and callbacks), so a new session is initialized;
+- quotes and orders are looked up by merchant reference within one store (Magento only guarantees increment ids to be unique per store): callbacks use the store of the callback URL, the success page the shopper's store; the redirect-flow callback URL now names the order's store (`___store` when store codes are not in URLs);
+- the return URL names the store of the order as well, and both URLs name it correctly for orders created in the admin: paying through a payment link ends on the success page of the right store and the callback finds the order;
+- links sent before this version, which do not name the store, still find an order of another store when no other order has the same number;
+- an order that only has its payment link stored accepts a payment of exactly that link;
+- the standard checkout uses the "create invoice" setting of the order's store, and reading a transaction before a capture and cancelling a session use the Dintero account of that store;
+- added `Dintero\Checkout\Model\Dintero::processOrderTransaction()` for callers that already have the order; `process()` keeps working and looks the order up in the current store first;
+- prevented duplicate orders when the success return and the callback arrive at the same time; a Dintero transaction can back only one order;
+- a payment that belongs to a cart or order of another store is never released: a callback sent to the wrong store can no longer void a valid authorization;
+- express and embedded callbacks answer unexpected errors with HTTP 500 instead of 4xx, so that Dintero retries them, and the admin is notified once when a paid transaction could not be turned into an order;
+- success page: when the shopper returns without the cart the payment was made for, the payment is left to the callback and the shopper is told not to pay again;
+- a Dintero transaction is also recognized by the ids Magento derives from it (`<id>-capture`, `<id>-void`, `<id>-refund`) when checking whether it already backs an order;
+- fixed the online paid amount being counted twice, with a second history comment, when the callback followed for an order that was created from an already captured payment;
+- prevented duplicate invoices and a false "Payment failed" when the success return and the callback process the payment of the same existing order at the same time: both are serialized with the lock used for order creation and work on a freshly loaded order;
+- validated that the transaction amount covers the quote; when the cart changed after payment, no order is created, the authorization is voided and a captured amount is reported to the admin for refund;
+- orders created from an inactive (merged) cart are put on hold for admin review;
+- verified that a transaction belongs to the order before processing it;
+- an order that already has a payment transaction is only updated by that same Dintero transaction; another transaction with the same merchant reference (e.g. a retried session) can no longer capture or decline it;
+- an order without a payment transaction only accepts a payment made in a Dintero session stored on that order (standard, express or embedded); a callback for another store's order with the same number can no longer pay or cancel it;
+- the session of a payment is taken from the Dintero API instead of the callback URL, so a wrong `session_id` in the URL can no longer cancel an order;
+- orders created in the admin also store the Dintero session of their payment link; the link is only saved and sent when Dintero returned both;
+- success page: validated the transaction id format and show an error instead of failing when the transaction cannot be processed;
+- success page: only the shopper's own pending Dintero order is cancelled; an order of another store with the same number is not mistaken for it;
+- success page: the shopper stays in the store named by the return URL when redirected to the success page or the cart;
+- success page: an order that was cancelled because its payment was refused no longer ends on the success page; the shopper gets the cart back when the payment failed, and is asked to contact the shop when the money may still be authorized;
+- a CANCELLED transaction declines the order on the standard checkout return/callback instead of placing it;
+- AUTHORIZATION_VOIDED is now treated as a failed transaction status, both when creating an order from a transaction and on the standard checkout return/callback, so a voided authorization declines the order instead of placing it;
+- every id interpolated into a Dintero URL path (transaction, session and account ids) is now URL-encoded, including capture, refund, void, session update/cancel, auth token requests and the admin backoffice transaction link;
+- updated the plugin version reported to Dintero (Dintero-System-Plugin-Version header);
+
 1.8.32
 - fixed online capture/refund item grouping: items are now keyed by order item id; previously unsaved invoice items (null id) collapsed all products into a single line and caused a "null as array offset" error on PHP 8.5, and bundle children were grouped by the invoice/creditmemo id;
 
