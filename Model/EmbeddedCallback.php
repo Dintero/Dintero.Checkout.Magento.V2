@@ -2,10 +2,12 @@
 
 namespace Dintero\Checkout\Model;
 
+use Magento\Framework\App\ObjectManager;
 use Magento\Framework\ObjectManagerInterface;
 use Magento\Framework\App\RequestInterface;
 use Magento\Framework\DataObjectFactory;
 use Magento\Framework\Serialize\SerializerInterface;
+use Magento\Framework\Webapi\Exception as WebapiException;
 use Magento\Quote\Model\QuoteFactory;
 use Magento\Quote\Model\ResourceModel\Quote;
 use Psr\Log\LoggerInterface;
@@ -67,6 +69,11 @@ class EmbeddedCallback implements \Dintero\Checkout\Api\EmbeddedCallbackInterfac
     protected $paymentMethodFactory;
 
     /**
+     * @var SalesReferenceLocator
+     */
+    private $salesReferenceLocator;
+
+    /**
      * EmbeddedCallback constructor.
      *
      * @param LoggerInterface $logger
@@ -78,6 +85,8 @@ class EmbeddedCallback implements \Dintero\Checkout\Api\EmbeddedCallbackInterfac
      * @param ObjectManagerInterface $objectManager
      * @param OrderFactory $orderFactory
      * @param CreateOrder $createOrder
+     * @param DinteroFactory $paymentMethodFactory
+     * @param SalesReferenceLocator|null $salesReferenceLocator
      */
     public function __construct(
         LoggerInterface $logger,
@@ -89,7 +98,8 @@ class EmbeddedCallback implements \Dintero\Checkout\Api\EmbeddedCallbackInterfac
         ObjectManagerInterface $objectManager,
         OrderFactory $orderFactory,
         CreateOrder $createOrder,
-        DinteroFactory $paymentMethodFactory
+        DinteroFactory $paymentMethodFactory,
+        ?SalesReferenceLocator $salesReferenceLocator = null
     ) {
         $this->logger = $logger;
         $this->request = $request;
@@ -101,6 +111,8 @@ class EmbeddedCallback implements \Dintero\Checkout\Api\EmbeddedCallbackInterfac
         $this->orderFactory = $orderFactory;
         $this->createOrder = $createOrder;
         $this->paymentMethodFactory = $paymentMethodFactory;
+        $this->salesReferenceLocator = $salesReferenceLocator
+            ?? ObjectManager::getInstance()->get(SalesReferenceLocator::class);
     }
 
     /**
@@ -118,31 +130,24 @@ class EmbeddedCallback implements \Dintero\Checkout\Api\EmbeddedCallbackInterfac
                 $request->setMerchantReference($this->request->getParam('merchant_reference'));
             }
 
+            // the callback URL carries the store code, and an increment id is unique per store only
             /** @var \Magento\Sales\Model\Order $order */
-            $order = $this->orderFactory->create()->loadByIncrementId($request->getMerchantReference());
-            if ($order->getId()) {
-                $this->paymentMethodFactory->create()->process($order->getIncrementId(), $request->getId());
+            $order = $this->orderFactory->create();
+            $orderId = $this->salesReferenceLocator->getOrderId((string)$request->getMerchantReference());
+            if ($orderId) {
+                $order->load($orderId);
+                $this->paymentMethodFactory->create()->processOrderTransaction($order, $request->getId());
                 return;
             }
 
-            /** @var \Magento\Quote\Model\Quote $quote */
-            $quote = $this->quoteFactory->create();
-            $this->quoteResource->load($quote, $request->getMerchantReference(), 'reserved_order_id');
-            $sessionId = $quote->getPayment()->getAdditionalInformation('id');
-            if (!$sessionId || $sessionId != $request->getSessionId()) {
-                throw new \Exception(__('Quote is not valid'));
-            }
-
-            $this->createOrder->createFromTransaction($quote, $request->getId());
+            $this->createOrder->createFromTransactionReference($request->getId());
         } catch (\Dintero\Checkout\Exception\PaymentCancelException $e) {
+            // CreateOrder already cleared the cart's Dintero session so that a new one is initialized
             $this->logger->info(sprintf(
                 'Payment cancelled for order %s. Reason: %s',
                 $request->getMerchantReference(),
                 $e->getMessage()
             ));
-            // clear session as after canceled payment session has to be re-initialized
-            $quote->getPayment()->unsAdditionalInformation('id');
-            $this->quoteResource->save($quote);
         } catch (\Dintero\Checkout\Exception\PaymentException $e) {
             $this->logger->info(sprintf(
                 'Payment declined for order %s. Reason: %s',
@@ -151,7 +156,12 @@ class EmbeddedCallback implements \Dintero\Checkout\Api\EmbeddedCallbackInterfac
             ));
         } catch (\Exception $e) {
             $this->logger->critical($e);
-            throw $e;
+            // Dintero retries on 5xx only; the REST API would answer a LocalizedException with a final 4xx
+            throw new WebapiException(
+                __('The callback could not be processed, please retry.'),
+                0,
+                WebapiException::HTTP_INTERNAL_ERROR
+            );
         }
     }
 }

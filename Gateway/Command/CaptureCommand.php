@@ -66,7 +66,7 @@ class CaptureCommand implements CommandInterface
             $transactionId = $invoice->getTransactionId();
         }
 
-        $transactionInfo = $this->api->getTransaction($transactionId);
+        $transactionInfo = $this->api->getTransaction($transactionId, $payment->getOrder()->getStoreId());
 
         if (!empty($transactionInfo['status']) && $transactionInfo['status'] === Client::STATUS_CAPTURED) {
             return $this;

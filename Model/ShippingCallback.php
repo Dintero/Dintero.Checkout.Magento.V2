@@ -13,6 +13,7 @@ use Dintero\Checkout\Model\Api\Request\Builder\GiftCardItemBuilder;
 use Dintero\Checkout\Model\Api\Request\Builder\ShippingOptionBuilder;
 use Dintero\Checkout\Model\Api\Request\LineIdGenerator;
 use Magento\Framework\Api\DataObjectHelper;
+use Magento\Framework\App\ObjectManager;
 use Magento\Framework\DataObjectFactory;
 use Magento\Framework\Exception\LocalizedException;
 use Magento\Framework\Serialize\SerializerInterface;
@@ -109,6 +110,11 @@ class ShippingCallback implements \Dintero\Checkout\Api\ShippingCallbackInterfac
     protected $giftCardItemBuilder;
 
     /**
+     * @var SalesReferenceLocator
+     */
+    private $salesReferenceLocator;
+
+    /**
      * ShippingCallback constructor.
      *
      * @param \Magento\Framework\App\RequestInterface $request
@@ -128,6 +134,7 @@ class ShippingCallback implements \Dintero\Checkout\Api\ShippingCallbackInterfac
      * @param RuleManagementInterface $ruleManagement
      * @param DiscountLineBuilder $discountLineBuilder
      * @param GiftCardItemBuilder $giftCardItemBuilder
+     * @param SalesReferenceLocator|null $salesReferenceLocator
      */
     public function __construct(
         \Magento\Framework\App\RequestInterface $request,
@@ -146,7 +153,8 @@ class ShippingCallback implements \Dintero\Checkout\Api\ShippingCallbackInterfac
         LineIdGenerator $lineIdGenerator,
         RuleManagementInterface $ruleManagement,
         DiscountLineBuilder $discountLineBuilder,
-        GiftCardItemBuilder $giftCardItemBuilder
+        GiftCardItemBuilder $giftCardItemBuilder,
+        ?SalesReferenceLocator $salesReferenceLocator = null
     ) {
         $this->request = $request;
         $this->logger = $logger;
@@ -165,6 +173,8 @@ class ShippingCallback implements \Dintero\Checkout\Api\ShippingCallbackInterfac
         $this->ruleManagement = $ruleManagement;
         $this->discountLineBuilder = $discountLineBuilder;
         $this->giftCardItemBuilder = $giftCardItemBuilder;
+        $this->salesReferenceLocator = $salesReferenceLocator
+            ?? ObjectManager::getInstance()->get(SalesReferenceLocator::class);
     }
 
     /**
@@ -187,9 +197,7 @@ class ShippingCallback implements \Dintero\Checkout\Api\ShippingCallbackInterfac
             RequestInterface::class
         );
 
-        /** @var \Magento\Quote\Model\Quote $quote */
-        $quote = $this->quoteFactory->create();
-        $this->quoteResource->load($quote, $request->getMerchantReference(), 'reserved_order_id');
+        $quote = $this->loadQuoteByReference((string)$request->getMerchantReference());
 
         $this->assertValidSession($quote, $request);
 
@@ -228,6 +236,26 @@ class ShippingCallback implements \Dintero\Checkout\Api\ShippingCallbackInterfac
         return $this->responseFactory->create()
             ->setShippingOptions($shippingOptions)
             ->setOrder($order);
+    }
+
+    /**
+     * Load the quote that reserved the reference in the store of the callback (empty quote when there is none)
+     *
+     * The callback URL carries the store code, and an increment id is unique per store only.
+     *
+     * @param string $merchantReference
+     * @return \Magento\Quote\Model\Quote
+     */
+    protected function loadQuoteByReference(string $merchantReference)
+    {
+        /** @var \Magento\Quote\Model\Quote $quote */
+        $quote = $this->quoteFactory->create();
+        $quoteId = $this->salesReferenceLocator->getQuoteId($merchantReference);
+        if ($quoteId) {
+            $this->quoteResource->load($quote, $quoteId);
+        }
+
+        return $quote;
     }
 
     /**
